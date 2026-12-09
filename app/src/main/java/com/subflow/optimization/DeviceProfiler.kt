@@ -65,15 +65,16 @@ object DeviceProfiler {
     val readTimeoutSec: Long get() = if (detect() == DeviceTier.LOW) 30 else 15
 
     // low tier stretches durations 20% to hold 60fps
-    fun animDurationScale(context: Context? = appContext): Float {
-        val refresh = try {
-            val display: Display? = context?.display
-            display?.refreshRate ?: 60f
+    private val refreshRate: Float by lazy {
+        try {
+            appContext?.getSystemService(android.hardware.display.DisplayManager::class.java)
+                ?.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate ?: 60f
         } catch (e: Exception) {
             60f
         }
-        return if (detect() == DeviceTier.LOW || refresh < 90f) 1.2f else 1.0f
     }
+
+    fun animDurationScale(): Float = if (detect() == DeviceTier.LOW || refreshRate < 90f) 1.2f else 1.0f
 
     fun animMs(base: Int): Int = (base * animDurationScale()).toInt()
 }

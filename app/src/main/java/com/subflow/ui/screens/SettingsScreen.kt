@@ -279,8 +279,8 @@ fun SettingsScreen(onBack: () -> Unit, onStats: () -> Unit = {}) {
 
 @Composable
 private fun apiKeySummary(): String {
-    val n = listOf(ApiKeys.subdl, ApiKeys.openSubtitles, ApiKeys.subsource).count { it.isNotBlank() }
-    return "$n / 3"
+    val n = listOf(ApiKeys.subdl, ApiKeys.openSubtitles, ApiKeys.subsource, ApiKeys.deepl, ApiKeys.gemini).count { it.isNotBlank() }
+    return "$n / 5"
 }
 
 private fun formatSize(bytes: Long): String = "%d MB".format(bytes / (1024 * 1024))
@@ -346,6 +346,8 @@ private fun ApiKeysDialog(onDismiss: () -> Unit) {
     var subdl by remember { mutableStateOf(ApiKeys.subdl) }
     var openSubs by remember { mutableStateOf(ApiKeys.openSubtitles) }
     var subsource by remember { mutableStateOf(ApiKeys.subsource) }
+    var deepl by remember { mutableStateOf(ApiKeys.deepl) }
+    var gemini by remember { mutableStateOf(ApiKeys.gemini) }
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -382,6 +384,8 @@ private fun ApiKeysDialog(onDismiss: () -> Unit) {
             KeyField("OpenSubtitles", "https://www.opensubtitles.com/consumers", stringResource(R.string.api_hint_os), openSubs) { openSubs = it }
             KeyField("SubDL", "https://subdl.com/panel/api", stringResource(R.string.api_hint_subdl), subdl) { subdl = it }
             KeyField("SubSource", "https://subsource.net/api-docs", stringResource(R.string.api_hint_subsource), subsource) { subsource = it }
+            KeyField("Gemini", "https://aistudio.google.com/apikey", stringResource(R.string.api_hint_gemini), gemini) { gemini = it }
+            KeyField("DeepL", "https://www.deepl.com/pro-api", stringResource(R.string.api_hint_deepl), deepl) { deepl = it }
 
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -392,6 +396,8 @@ private fun ApiKeysDialog(onDismiss: () -> Unit) {
                     ApiKeys.subdl = subdl
                     ApiKeys.openSubtitles = openSubs
                     ApiKeys.subsource = subsource
+                    ApiKeys.deepl = deepl
+                    ApiKeys.gemini = gemini
                     onDismiss()
                 }) {
                     Text(stringResource(R.string.save), color = SubFlowColors.Accent)

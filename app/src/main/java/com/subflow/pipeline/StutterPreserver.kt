@@ -20,7 +20,7 @@ object StutterPreserver {
     private val tr = Locale("tr")
 
     // a single letter, a dash, then a letter: the classic stutter opener.
-    private val sourceStutter = Regex("""^\s*\p{L}-\p{L}""")
+    private val sourceStutter = Regex("""^\s*(\p{L})-\1""", RegexOption.IGNORE_CASE)
 
     // the source word that is being stuttered, e.g. "Akaishi-san" in "A-Akaishi-san".
     private val sourceWord = Regex("""^\s*\p{L}-([\p{L}][\p{L}'’-]*)""")

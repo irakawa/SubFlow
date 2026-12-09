@@ -13,9 +13,7 @@ data class SubtitleCandidate(
     val headers: Map<String, String> = emptyMap(),
     val magnet: String? = null,    // torrent magnet, last-resort streamer
     val score: Int = 0             // release match score
-) {
-    val directlyDownloadable: Boolean get() = downloadUrl != null
-}
+)
 
 /** downloaded subtitle, already utf-8 */
 @Immutable
@@ -29,7 +27,8 @@ data class DownloadedSubtitle(
      * (ContentIdentity.episodeConfirmed). Carried from the cascade so the result can
      * say so, whether this file is served directly or translated first.
      */
-    val episodeVerified: Boolean = true
+    val episodeVerified: Boolean = true,
+    val siteMachineTranslated: Boolean = false
 )
 
 @Immutable

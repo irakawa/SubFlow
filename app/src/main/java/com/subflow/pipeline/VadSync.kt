@@ -107,10 +107,13 @@ object VadSync {
     /** best offset and fps scale, or null if confidence is too low. */
     fun align(audio: BooleanArray, cues: List<SyncEngine.SrtCue>): SyncResult? {
         if (cues.isEmpty() || audio.size < 500) return null
+        val density = audio.count { it }.toDouble() / audio.size
+        if (density >= 0.95) return null
         var best: SyncResult? = null
         for (ratio in FPS_RATIOS) {
             val sub = bitmapFromCues(cues, audio.size, ratio)
-            val (offsetFrames, score) = bestOffset(audio, sub) ?: continue
+            val (offsetFrames, raw) = bestOffset(audio, sub) ?: continue
+            val score = ((raw - density) / (1 - density)).coerceIn(0.0, 1.0)
             val result = SyncResult(offsetFrames.toLong() * FRAME_MS, ratio, score)
             if (best == null || result.confidence > best!!.confidence) best = result
         }
@@ -176,12 +179,8 @@ object VadSync {
             ((b[off + 3].toInt() and 0xFF) shl 24)
 
     /**
-     * Apply the offset + scale to the SRT content.
-     *
-     * Intentionally unused right now: PipelineRunner.withVadObservation explains why a
-     * reading is not acted on while [align]'s confidence is a measure of the audio's
-     * speech density rather than of agreement. Kept because it is correct in itself and
-     * is what the pipeline will call again once that statistic is replaced.
+     * Apply the offset + scale to the SRT content. Unused: PipelineRunner.withVadObservation
+     * explains why an energy-based reading is not applied to real film audio.
      */
     fun apply(content: String, result: SyncResult): String {
         val cues = SyncEngine.parseSrt(content).map {

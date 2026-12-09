@@ -1,6 +1,7 @@
 package com.subflow.pipeline
 
 import com.subflow.R
+import com.subflow.data.ApiKeys
 import com.subflow.utils.L10n
 import com.subflow.utils.Net
 import kotlinx.coroutines.delay
@@ -8,7 +9,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * free translation cascade, reliability order: google gtx, google clients5, libretranslate, mymemory.
+ * translation cascade: DeepL when a key is set, then the free google gtx, google clients5, mymemory,
+ * and last the on-device ML Kit translator, which has no quota.
  * returns null if every provider is down. batches lines so cues keep context.
  */
 object TranslationEngine {
@@ -70,29 +72,42 @@ object TranslationEngine {
         sourceLang: String,
         targetLang: String = "tr",
         unhealthy: MutableSet<String>? = null,
-        avoid: String? = null,
+        avoid: Collection<String> = emptyList(),
         onLog: suspend (String) -> Unit
     ): MtResult? {
         if (lines.isEmpty()) return MtResult(emptyList(), "none")
         val src = normalizeLang(sourceLang)
         if (src == targetLang) return MtResult(lines, "passthrough")
         val joined = lines.joinToString(SEP)
+        val deeplKey = ApiKeys.deepl.ifBlank { null }?.takeIf { it != disabledDeeplKey }
 
-        // alive providers, distinct infra. dead ones removed.
-        val providers = listOf<Pair<String, suspend () -> String?>>(
-            "Google" to { googleGtx(joined, src, targetLang) },
-            "GoogleDict" to { googleDict(joined, src, targetLang) },
-            "LibreTranslate" to { libreTranslate("https://translate.fedilab.app/translate", joined, src, targetLang) },
-            "MyMemory" to { myMemoryBatch(lines, src, targetLang)?.joinToString(SEP) }
-        ).filterNot { it.first == avoid } // skip the provider that produced nonsense
+        val providers = buildList<Pair<String, suspend () -> String?>> {
+            if (deeplKey != null) add("DeepL" to { deepl(lines, src, targetLang, deeplKey)?.joinToString(SEP) })
+            add("Google" to { googleGtx(joined, src, targetLang) })
+            add("GoogleDict" to { googleDict(joined, src, targetLang) })
+            if (System.currentTimeMillis() >= myMemoryBlockedUntil) {
+                add("MyMemory" to { myMemoryBatch(lines, src, targetLang)?.joinToString(SEP) })
+            }
+            add("OnDevice" to { onDevice(lines, src, targetLang, onLog)?.joinToString(SEP) })
+        }.filterNot { it.first in avoid }
             .sortedBy { if (unhealthy?.contains(it.first) == true) 1 else 0 }
+        return runProviders(lines, src, targetLang, providers, unhealthy, onLog)
+    }
 
+    internal suspend fun runProviders(
+        lines: List<String>,
+        src: String,
+        targetLang: String,
+        providers: List<Pair<String, suspend () -> String?>>,
+        unhealthy: MutableSet<String>?,
+        onLog: suspend (String) -> Unit
+    ): MtResult? {
         for ((name, provider) in providers) {
+            val alreadyFailed = unhealthy?.contains(name) == true
             lastFail = null
             var result = attempt { provider() }
-            // 429s recover fast, one paced retry beats burning the whole pool
-            if (result == null && lastFail?.contains("429") == true) {
-                delay(2000)
+            if (result == null && !alreadyFailed && lastFail?.contains("429") == true) {
+                delay(RATE_LIMIT_RETRY_MS)
                 lastFail = null
                 result = attempt { provider() }
             }
@@ -100,7 +115,6 @@ object TranslationEngine {
             if (result != null) {
                 val parts = result.split("␟").map { it.trim() }
                 val cleaned = if (parts.size == lines.size) parts else {
-                    // separator got mangled, fall back to per-line
                     val byLine = result.split('\n').map { it.trim() }.filter { it != "␟" && it.isNotBlank() }
                     if (byLine.size == lines.size) byLine else null
                 }
@@ -112,10 +126,55 @@ object TranslationEngine {
                 failDetail = if (cleaned == null) "lines ${parts.size}/${lines.size}" else "echo"
             }
             unhealthy?.add(name)
-            // include the reason so a screenshot is diagnosable
             onLog(L10n.t(R.string.log_provider_fail, name + (failDetail?.let { " · $it" } ?: "")))
         }
         return null
+    }
+
+    private const val RATE_LIMIT_RETRY_MS = 2000L
+
+    @Volatile private var disabledDeeplKey: String? = null
+    @Volatile private var myMemoryBlockedUntil = 0L
+
+    internal fun deeplTarget(code: String): String = when (code) {
+        "en" -> "EN-US"
+        "pt" -> "PT-PT"
+        else -> code.uppercase()
+    }
+
+    private val deeplSources = setOf(
+        "ar", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hu", "id", "it", "ja", "ko",
+        "lt", "lv", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "zh"
+    )
+
+    internal fun deeplHost(key: String): String =
+        if (key.endsWith(":fx")) "https://api-free.deepl.com" else "https://api.deepl.com"
+
+    private suspend fun deepl(lines: List<String>, src: String, target: String, key: String): List<String>? {
+        val nonBlank = lines.indices.filter { lines[it].isNotBlank() }
+        if (nonBlank.isEmpty()) return lines
+        val payload = JSONObject()
+            .put("text", JSONArray(nonBlank.map { lines[it] }))
+            .put("target_lang", deeplTarget(target))
+        if (src in deeplSources) payload.put("source_lang", src.uppercase())
+        val (resp, err) = Net.postJsonDetailed(
+            deeplHost(key) + "/v2/translate",
+            payload.toString(),
+            mapOf("Authorization" to "DeepL-Auth-Key $key")
+        )
+        if (resp == null) {
+            when (err) {
+                "HTTP 403" -> { disabledDeeplKey = key; lastFail = L10n.t(R.string.reason_key_rejected) }
+                "HTTP 456" -> { disabledDeeplKey = key; lastFail = L10n.t(R.string.reason_quota_used) }
+                else -> lastFail = err
+            }
+            return null
+        }
+        val arr = runCatching { JSONObject(resp).getJSONArray("translations") }.getOrNull()
+        if (arr == null || arr.length() != nonBlank.size) { lastFail = "parse"; return null }
+        val out = lines.toMutableList()
+        nonBlank.forEachIndexed { k, i -> out[i] = arr.getJSONObject(k).optString("text") }
+        return out
     }
 
     /**
@@ -215,20 +274,6 @@ object TranslationEngine {
         return out.toString().ifBlank { null }
     }
 
-    private suspend fun libreTranslate(endpoint: String, text: String, src: String, target: String): String? {
-        val body = JSONObject()
-            .put("q", text)
-            .put("source", src)
-            .put("target", target)
-            .put("format", "text")
-            .toString()
-        val (resp, err) = Net.postJsonDetailed(endpoint, body)
-        if (resp == null) { lastFail = err; return null }
-        return runCatching {
-            JSONObject(resp).optString("translatedText").ifBlank { null }
-        }.getOrNull() ?: run { lastFail = "parse"; null }
-    }
-
     private suspend fun myMemoryBatch(lines: List<String>, src: String, target: String): List<String>? {
         // mymemory caps at ~500 bytes, go line by line
         val out = mutableListOf<String>()
@@ -241,15 +286,69 @@ object TranslationEngine {
                 val (resp, err) = Net.getStringDetailed(
                     "https://api.mymemory.translated.net/get?q=$enc&langpair=$src|$target"
                 )
-                if (resp == null) { lastFail = err; return null }
+                if (resp == null) {
+                    if (err == "HTTP 429") blockMyMemoryForToday()
+                    lastFail = err
+                    return null
+                }
                 val t = runCatching {
                     JSONObject(resp).getJSONObject("responseData").optString("translatedText")
                 }.getOrNull() ?: run { lastFail = "parse"; return null }
-                if (t.contains("MYMEMORY WARNING", true)) { lastFail = "quota"; return null }
+                if (t.contains("MYMEMORY WARNING", true)) {
+                    blockMyMemoryForToday()
+                    lastFail = L10n.t(R.string.reason_quota_used)
+                    return null
+                }
                 sb.append(t)
             }
             out += sb.toString()
         }
         return out
+    }
+
+    private const val ON_DEVICE_MODEL_TIMEOUT_MS = 5 * 60_000L
+    private const val ON_DEVICE_BATCH_TIMEOUT_MS = 60_000L
+
+    private val onDeviceClients = java.util.concurrent.ConcurrentHashMap<String, com.google.mlkit.nl.translate.Translator>()
+    private val onDeviceReady = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+
+    private suspend fun <T> com.google.android.gms.tasks.Task<T>.await(): T =
+        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            addOnSuccessListener { if (cont.isActive) cont.resume(it) {} }
+            addOnFailureListener { if (cont.isActive) cont.resumeWith(Result.failure(it)) }
+        }
+
+    private suspend fun onDevice(
+        lines: List<String>,
+        src: String,
+        target: String,
+        onLog: suspend (String) -> Unit
+    ): List<String>? {
+        val from = com.google.mlkit.nl.translate.TranslateLanguage.fromLanguageTag(src)
+        val to = com.google.mlkit.nl.translate.TranslateLanguage.fromLanguageTag(target)
+        if (from == null || to == null) { lastFail = "unsupported"; return null }
+        val key = "$from>$to"
+        val translator = onDeviceClients.getOrPut(key) {
+            com.google.mlkit.nl.translate.Translation.getClient(
+                com.google.mlkit.nl.translate.TranslatorOptions.Builder()
+                    .setSourceLanguage(from)
+                    .setTargetLanguage(to)
+                    .build()
+            )
+        }
+        if (key !in onDeviceReady) {
+            onLog(L10n.t(R.string.log_ondevice_model))
+            kotlinx.coroutines.withTimeoutOrNull(ON_DEVICE_MODEL_TIMEOUT_MS) { translator.downloadModelIfNeeded().await() }
+                ?: run { lastFail = "model download timed out"; return null }
+            onDeviceReady += key
+        }
+        return kotlinx.coroutines.withTimeoutOrNull(ON_DEVICE_BATCH_TIMEOUT_MS) {
+            lines.map { line -> if (line.isBlank()) line else translator.translate(line).await() }
+        } ?: run { lastFail = "timed out"; null }
+    }
+
+    private fun blockMyMemoryForToday() {
+        val day = 24L * 60 * 60 * 1000
+        myMemoryBlockedUntil = (System.currentTimeMillis() / day + 1) * day
     }
 }

@@ -8,7 +8,6 @@ import com.subflow.models.Release
 import com.subflow.models.SubtitleCandidate
 import com.subflow.optimization.DeviceProfiler
 import com.subflow.sources.Addic7edSource
-import com.subflow.sources.AnimeToshoSource
 import com.subflow.sources.ArchiveOrgSource
 import com.subflow.sources.BSPlayerSource
 import com.subflow.sources.FallbackSource
@@ -50,7 +49,7 @@ class SubtitleCascade(
         val keys = ApiKeys
         val all = listOf(
             // tier 1, human translations
-            AnimeToshoSource(), NyaaSource(), KitsunekkoSource(),
+            NyaaSource(), KitsunekkoSource(),
             Addic7edSource(), OpenSubtitlesOrgSource(), SubSourceSource(keys.orNull(keys.subsource)),
             // tier 2, mixed
             SubDLSource(keys.orNull(keys.subdl)),
@@ -78,7 +77,7 @@ class SubtitleCascade(
     private suspend fun multiQuerySearch(source: SubtitleSource, release: Release): List<SubtitleCandidate> {
         val all = mutableListOf<SubtitleCandidate>()
         for (variant in titleVariants(release)) {
-            val found = withTimeoutOrNull(10_000L) {
+            val found = withTimeoutOrNull(VARIANT_TIMEOUT_MS) {
                 runCatching {
                     source.search(release.copy(title = variant)) { msg -> onLog("   $msg") }
                 }.getOrElse {
@@ -86,7 +85,10 @@ class SubtitleCascade(
                     onLog(L10n.t(R.string.log_source_error, source.name, it.message?.take(80) ?: "?"))
                     emptyList()
                 }
-            } ?: emptyList()
+            } ?: run {
+                onLog(L10n.t(R.string.log_source_timeout, source.name, (VARIANT_TIMEOUT_MS / 1000).toInt()))
+                emptyList()
+            }
             all += found
             if (all.size >= 5) break // enough angles for this source
         }
@@ -130,28 +132,40 @@ class SubtitleCascade(
 
                 // identity gate before download so wrong episode/year never costs a
                 // fetch. page-only candidates still surface as leads.
-                val (identityOk, rejected) = candidates.partition { ContentIdentity.verify(it.title, release) }
+                val (identityOk, rejected) = candidates.partition {
+                    ContentIdentity.verify(it.title, release) && !forcedOnly.containsMatchIn(it.title)
+                }
                 rejected.forEach {
                     onLog(L10n.t(R.string.log_identity_reject, it.title.take(80)))
+                    val episode = ContentIdentity.extractEpisode(it.title, release.type, release)
                     if (it.pageUrl != null && it.downloadUrl == null &&
-                        ContentIdentity.titleResembles(it.title, release)
+                        ContentIdentity.titleResembles(it.title, release) &&
+                        (release.episode == null || episode == null || episode == release.episode)
                     ) leads += it
                 }
 
                 identityOk.forEach { c -> c.magnet?.let { magnets += it } } // verified torrents
-                for (candidate in identityOk.sortedByDescending { ContentIdentity.matchScore(release, it.title) }.take(5)) {
+                val downloadOrder = identityOk.sortedWith(
+                    compareByDescending<SubtitleCandidate> { it.language == release.targetLang }
+                        .thenByDescending { ContentIdentity.matchScore(release, it.title) }
+                )
+                for (candidate in downloadOrder.take(5)) {
                     // a malformed archive must not abort the whole cascade
-                    var downloaded = try {
+                    val (fetched, failure) = try {
                         download(candidate, release)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
-                        null
+                        null to (e.javaClass.simpleName)
                     }
-                    if (downloaded == null) {
+                    if (fetched == null) {
+                        if (candidate.downloadUrl != null) {
+                            onLog(L10n.t(R.string.log_download_failed, candidate.sourceName, failure ?: "?", candidate.title.take(70)))
+                        }
                         if (candidate.pageUrl != null) leads += candidate
                         continue
                     }
+                    var downloaded: DownloadedSubtitle = fetched
                     // site language tag is unreliable, detect from content
                     val detected = LangDetect.detect(downloaded.content)
                     if (detected != null && detected != downloaded.language) {
@@ -174,6 +188,10 @@ class SubtitleCascade(
                     // weak one is kept as fallback but lets a later source win.
                     // non-target languages become translation input.
                     when {
+                        verifiedTarget && source.machineTranslatesTargets -> {
+                            weakTargets += downloaded.copy(siteMachineTranslated = true)
+                            onLog(L10n.t(R.string.log_site_mt_fallback, candidate.sourceName, downloaded.fileName))
+                        }
                         verifiedTarget -> {
                             val idScore = ContentIdentity.matchScore(release, candidate.title)
                             if (idScore >= ContentIdentity.SCORE_GATE) {
@@ -227,16 +245,20 @@ class SubtitleCascade(
     }
 
     // downloads a candidate, then unzips, fixes encoding, converts ass to srt
-    private suspend fun download(candidate: SubtitleCandidate, release: Release): DownloadedSubtitle? {
+    private suspend fun download(candidate: SubtitleCandidate, release: Release): Pair<DownloadedSubtitle?, String?> {
         var url = candidate.downloadUrl
         var headers = candidate.headers
 
         if (candidate.sourceName == "OpenSubtitles" && url?.contains("#file_id=") == true) {
-            url = OpenSubtitlesSource.resolveDownload(candidate)
+            val (link, error) = OpenSubtitlesSource.resolveDownload(candidate)
+            if (link == null && error != null) return null to error
+            url = link
+            headers = emptyMap()
         }
-        if (url == null) return null
+        if (url == null) return null to L10n.t(R.string.reason_no_download_link)
 
-        val bytes = Net.getBytes(url, headers) ?: return null
+        val (bytes, error) = Net.getBytesDetailed(url, headers)
+        if (bytes == null) return null to error
         return bytesToSubtitle(bytes, candidate, release)
     }
 
@@ -257,13 +279,13 @@ class SubtitleCascade(
         return if (entries.size == 1) srtFirst.first() else null
     }
 
-    private fun bytesToSubtitle(raw: ByteArray, candidate: SubtitleCandidate, release: Release): DownloadedSubtitle? {
+    private fun bytesToSubtitle(raw: ByteArray, candidate: SubtitleCandidate, release: Release): Pair<DownloadedSubtitle?, String?> {
         var bytes = raw
         if (FileUtils.looksLikeXz(bytes)) {
-            bytes = FileUtils.unxz(bytes) ?: return null // AnimeTosho .ass.xz / .srt.xz
+            bytes = FileUtils.unxz(bytes) ?: return null to L10n.t(R.string.reason_unpack_failed) // AnimeTosho .ass.xz / .srt.xz
         }
         if (FileUtils.looksLikeGzip(bytes)) {
-            bytes = FileUtils.gunzip(bytes) ?: return null
+            bytes = FileUtils.gunzip(bytes) ?: return null to L10n.t(R.string.reason_unpack_failed)
         }
         var fileName = candidate.title.take(120)
         val archiveEntries = when {
@@ -272,23 +294,23 @@ class SubtitleCascade(
             else -> null
         }
         if (archiveEntries != null) {
-            val best = pickArchiveEntry(archiveEntries, release) ?: return null
+            val best = pickArchiveEntry(archiveEntries, release) ?: return null to L10n.t(R.string.reason_archive_no_episode)
             fileName = best.first
             bytes = best.second
         }
-        var content = FileUtils.toUtf8(bytes)
-        if (content.isBlank()) return null
+        var content = FileUtils.toUtf8(bytes, candidate.language)
+        if (content.isBlank()) return null to L10n.t(R.string.reason_no_cues)
         // guard against an HTML error page
         val head = content.trimStart().take(60).lowercase()
-        if (head.startsWith("<!doctype") || head.startsWith("<html")) return null
+        if (head.startsWith("<!doctype") || head.startsWith("<html")) return null to L10n.t(R.string.reason_web_page)
         if (fileName.endsWith(".ass", true) || fileName.endsWith(".ssa", true) ||
             content.contains("[Script Info]", ignoreCase = true)
         ) {
             content = FileUtils.assToSrt(content)
-            if (content.isBlank()) return null
+            if (content.isBlank()) return null to L10n.t(R.string.reason_no_cues)
         }
         // must contain at least one cue
-        if (!Regex("\\d{2}:\\d{2}:\\d{2}[,.]\\d{3}\\s*-->").containsMatchIn(content)) return null
+        if (!Regex("\\d{2}:\\d{2}:\\d{2}[,.]\\d{3}\\s*-->").containsMatchIn(content)) return null to L10n.t(R.string.reason_no_cues)
         return DownloadedSubtitle(
             fileName = fileName,
             content = content,
@@ -297,6 +319,11 @@ class SubtitleCascade(
             // the gate can pass a candidate that never names an episode; record whether
             // this one actually did, so the result can be honest about it downstream
             episodeVerified = ContentIdentity.episodeConfirmed(candidate.title, release)
-        )
+        ) to null
+    }
+
+    private companion object {
+        const val VARIANT_TIMEOUT_MS = 20_000L
+        val forcedOnly = Regex("""\bforced\b|\bforeign[ ._-]?parts\b""", RegexOption.IGNORE_CASE)
     }
 }

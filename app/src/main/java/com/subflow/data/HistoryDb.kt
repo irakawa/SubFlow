@@ -73,7 +73,7 @@ interface HistoryDao {
     suspend fun prune(keep: Int)
 }
 
-@Database(entities = [HistoryEntry::class, FavoriteEntry::class], version = 3, exportSchema = false)
+@Database(entities = [HistoryEntry::class, FavoriteEntry::class], version = 3, exportSchema = true)
 abstract class SubFlowDb : RoomDatabase() {
     abstract fun historyDao(): HistoryDao
     abstract fun favoriteDao(): FavoriteDao
@@ -85,7 +85,7 @@ abstract class SubFlowDb : RoomDatabase() {
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext, SubFlowDb::class.java, "subflow.db"
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                ).fallbackToDestructiveMigrationOnDowngrade().build().also { instance = it }
             }
     }
 }

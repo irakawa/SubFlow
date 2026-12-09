@@ -17,7 +17,6 @@ import com.subflow.models.LogLevel
 import com.subflow.models.PipelineStatus
 import com.subflow.models.Release
 import com.subflow.models.SubtitleResult
-import com.subflow.optimization.MemoryManager
 import com.subflow.service.PipelineService
 import com.subflow.service.ResultNotifier
 import com.subflow.utils.AppForeground
@@ -41,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Singleton pipeline runtime. State lives outside the UI process and survives backgrounding via a foreground service. */
 object PipelineRunner {
@@ -95,6 +95,8 @@ object PipelineRunner {
     }
 
     private const val MAX_LOG_ENTRIES = 1000
+    private const val WHISPER_CONSENT_TIMEOUT_MS = 120_000L
+    private const val VAD_AUDIO_SECONDS = 900
 
     private suspend fun log(level: LogLevel, message: String) {
         // cascade coroutines log concurrently, so append via CAS
@@ -235,11 +237,14 @@ object PipelineRunner {
                 _progress.value = 1f
                 val done = _results.value.isNotEmpty()
                 _status.value = if (done) PipelineStatus.DONE else PipelineStatus.FAILED
-                if (writeHist) writeHistory(appContext, fullBatch)
+                val historyId = if (writeHist) writeHistory(appContext, fullBatch) else null
                 // if the user has left the app, surface the result with Save/Share actions
                 if (done && !AppForeground.isForeground) {
                     try {
-                        ResultNotifier.notifyReady(appContext, _results.value.size)
+                        val ready = _results.value
+                        kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            ResultNotifier.notifyReady(appContext, ready, historyId)
+                        }
                     } catch (e: Exception) { /* notifications optional */ }
                 }
             } catch (e: CancellationException) {
@@ -250,7 +255,6 @@ object PipelineRunner {
                 log(LogLevel.ERROR, L10n.t(R.string.log_pipeline_error, e.message ?: e.javaClass.simpleName))
                 _status.value = PipelineStatus.FAILED
             } finally {
-                MemoryManager.clear()
                 // never leave the pipeline stuck RUNNING, but not while being cancelled.
                 // isActive is false in a cancelled coroutine's finally, otherwise this would
                 // win the race with cancel()'s CANCELLED write and show "not found" instead.
@@ -269,10 +273,10 @@ object PipelineRunner {
         return start(context, lastBatch)
     }
 
-    private suspend fun writeHistory(context: Context, releases: List<Release>) {
+    private suspend fun writeHistory(context: Context, releases: List<Release>): Long? {
         val first = releases.first()
         val results = _results.value
-        try {
+        return try {
             val entry = HistoryEntry(
                 title = first.displayName() +
                     if (releases.size > 1) " – E%02d".format(java.util.Locale.ROOT, releases.last().episode ?: 0) else "",
@@ -304,10 +308,12 @@ object PipelineRunner {
             if (results.isNotEmpty() && ep != null) {
                 db.favoriteDao().advanceEpisode(first.title, ep, System.currentTimeMillis())
             }
+            id
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e // don't let a cancel mid-write look like a normal finish
         } catch (e: Exception) {
             android.util.Log.w("SubFlow", "history write failed", e)
+            null
         }
     }
 
@@ -327,6 +333,8 @@ object PipelineRunner {
             put("codec", first.codec)
             put("audio", first.audio)
             put("tags", first.tags.joinToString(","))
+            first.year?.let { put("year", it) }
+            first.releaseGroup?.let { put("releaseGroup", it) }
             first.httpUrl?.let { put("httpUrl", it) }
             put("targetLang", first.targetLang)
         }.toString()
@@ -449,6 +457,7 @@ object PipelineRunner {
                 .map { it.first }
                 .toMutableList()
             var sourceSub: DownloadedSubtitle? = translationCandidates.firstOrNull()
+            var servicesDown = false
 
             // no sub found but there's an http server, pull a track from the ffmpeg stream
             if (sourceSub == null && release.httpUrl != null) {
@@ -491,7 +500,7 @@ object PipelineRunner {
             if (sourceSub == null && results.isEmpty() && release.httpUrl != null) {
                 val srt = whisperPath(context, release)
                 if (srt != null) {
-                    sourceSub = DownloadedSubtitle(outName, srt, "en", "Whisper")
+                    sourceSub = DownloadedSubtitle(outName, srt, LangDetect.detect(srt) ?: "en", "Whisper")
                 }
             }
             if (sourceSub != null && translationCandidates.none { it === sourceSub }) {
@@ -499,13 +508,18 @@ object PipelineRunner {
             }
 
             // source-language sub, translate then post-process. if the first
-            // candidate is rejected at the gate, try the next (max 3). single-shot
+            // candidate is rejected at the gate, try the next (max 5). single-shot
             // would report "not found" despite a good EN source
             if (results.isEmpty()) {
                 for (cand in translationCandidates.take(5)) {
                     log(LogLevel.STEP, L10n.t(R.string.log_step5, cand.language.uppercase(), targetUpper))
                     setProgress(0.75f)
-                    val translated = translateSubtitle(cand, release) ?: continue
+                    val outcome = translateSubtitle(cand, release)
+                    if (outcome.servicesDown) {
+                        servicesDown = true
+                        break
+                    }
+                    val translated = outcome.result ?: continue
                     // our own post-processed output, reject only on a positive
                     // wrong-language reading. null is short/ambiguous, not a contradiction
                     val det = LangDetect.detect(translated.content)
@@ -515,14 +529,14 @@ object PipelineRunner {
                     }
                     log(LogLevel.ERROR, L10n.t(R.string.log_gate_reject, cand.sourceName, det.uppercase(), targetUpper))
                 }
-                if (results.isEmpty() && translationCandidates.isNotEmpty()) {
+                if (results.isEmpty() && servicesDown) {
                     log(LogLevel.ERROR, L10n.t(R.string.log_translate_all_down))
                 }
             }
 
             // last resort: the sub lives only inside a torrent (fresh airing episode).
-            // stream just its subtitle track, the video is never downloaded, then
-            // translate it if it isn't already the target language.
+            // stream the file through ffmpeg (pieces are fetched as it reads and deleted
+            // afterwards), then translate the track if it isn't already the target language.
             if (results.isEmpty() && cascadeResult.magnets.isNotEmpty()) {
                 log(LogLevel.STEP, L10n.t(R.string.log_torrent_stream))
                 // one warm DHT session tries the best-seeded magnets in turn,
@@ -540,10 +554,15 @@ object PipelineRunner {
                             episodeLabel = release.displayName(), syncWarning = null,
                             qualityScore = Quality.TORRENT
                         )
+                    } else if (servicesDown) {
+                        log(LogLevel.ERROR, L10n.t(R.string.log_translate_all_down))
+                        null
                     } else {
-                        translateSubtitle(
+                        val outcome = translateSubtitle(
                             DownloadedSubtitle(outName, srt, det ?: "en", "Torrent (streamed)"), release
-                        )?.copy(fileName = outName, episodeLabel = release.displayName())
+                        )
+                        if (outcome.servicesDown) log(LogLevel.ERROR, L10n.t(R.string.log_translate_all_down))
+                        outcome.result?.copy(fileName = outName, episodeLabel = release.displayName())
                     }
                     if (produced != null) results += produced
                 }
@@ -556,16 +575,18 @@ object PipelineRunner {
                 val report = SyncEngine.validateAndSync(release, w.fileName, w.content)
                 report.warning?.let { log(LogLevel.WARN, it) }
                 if (!w.episodeVerified) log(LogLevel.WARN, L10n.t(R.string.log_episode_unverified, w.fileName))
+                val base = if (w.siteMachineTranslated) Quality.TRANSLATED_RAW else Quality.HUMAN
                 results += SubtitleResult(
                     fileName = outName,
                     content = report.content,
                     sourceName = w.sourceName,
-                    method = L10n.t(R.string.log_method_human),
+                    method = L10n.t(if (w.siteMachineTranslated) R.string.log_method_site_mt else R.string.log_method_human),
                     sizeBytes = report.content.toByteArray().size,
                     episodeLabel = release.displayName(),
                     syncWarning = report.warning,
-                    qualityScore = if (w.episodeVerified) Quality.HUMAN
-                    else Quality.withUnverifiedEpisode(Quality.HUMAN),
+                    qualityScore = if (w.episodeVerified) base
+                    else Quality.withUnverifiedEpisode(base),
+                    rawMachineTranslation = w.siteMachineTranslated,
                     episodeVerified = w.episodeVerified
                 )
             }
@@ -596,7 +617,7 @@ object PipelineRunner {
             pass
         }
         results.clear()
-        results.addAll(gated)
+        results.addAll(gated.distinctBy { it.content })
 
         // vad sync, real alignment when an http source is available
         if (results.isNotEmpty() && release.httpUrl != null) {
@@ -608,7 +629,8 @@ object PipelineRunner {
         if (results.isNotEmpty()) {
             log(LogLevel.STEP, L10n.t(R.string.log_step6, results.size, outName))
             if (com.subflow.data.AppSettings.autoSave) {
-                results.forEach { FileUtils.saveToDownloads(context, it.fileName, it.content) }
+                val failedSaves = results.count { !FileUtils.saveToDownloads(context, it.fileName, it.content) }
+                if (failedSaves > 0) log(LogLevel.WARN, L10n.t(R.string.log_autosave_failed, failedSaves))
             }
         } else {
             log(LogLevel.ERROR, L10n.t(R.string.log_not_found, cascadeResult.anglesTried))
@@ -635,7 +657,7 @@ object PipelineRunner {
     private suspend fun vadSyncResults(context: Context, release: Release, results: MutableList<SubtitleResult>) {
         log(LogLevel.STEP, L10n.t(R.string.log_vad_start))
         setProgress(0.9f)
-        val wav = FFmpegTools.extractAudioFromHttp(release.httpUrl!!, context.cacheDir) {
+        val wav = FFmpegTools.extractAudioFromHttp(release.httpUrl!!, context.cacheDir, maxSeconds = VAD_AUDIO_SECONDS) {
             log(LogLevel.INFO, it)
         } ?: run { log(LogLevel.WARN, L10n.t(R.string.log_vad_fail)); return }
 
@@ -667,36 +689,17 @@ object PipelineRunner {
     }
 
     /**
-     * What a VAD reading is allowed to change. Deliberately almost nothing.
+     * What a VAD reading is allowed to change: the bounded score nudge, nothing else.
      *
-     * [VadSync.overlapScore] divides by the subtitle's own speech frames and never counts
-     * the audio side, so its floor is the audio's speech density rather than zero, and
-     * [VadSync.align] takes the maximum over roughly eighteen thousand offsets against a
-     * fixed 0.55 gate. Measured on a 24-minute timeline, a completely unrelated subtitle
-     * scores 0.595 where the audio is 54% speech and 0.892 where it is 88%: the gate is a
-     * gate on density, not on agreement, and it clears for the wrong episode.
-     *
-     * Until that statistic is replaced with one that is normalised against its own
-     * baseline, a reading is an observation and nothing more:
-     *
-     *  - the timings are not rewritten. The scale factors that came back in those
-     *    measurements were 1.0427 and 0.9590, and applying either to a 24-minute episode
-     *    drags the last cue about a minute off. Correct timing was being broken on the
-     *    strength of a number that does not mean what it looks like.
-     *  - the sync warning is not retracted. SyncEngine's "release tags don't match,
-     *    check this" is the one honest warning the pipeline produces, and an unreliable
-     *    correlation is not grounds to withdraw it.
-     *
-     * The score nudge stays. It is bounded to +1..+10 and [Quality.episodeAwareSync]
-     * already refuses to lift a result whose episode nothing confirmed.
+     * The speech bitmap comes from RMS energy, so music and effects read as speech.
+     * Measured on a real film with its official subtitles (Tears of Steel, CC-BY), the
+     * best match landed 138 s away from the true alignment with no clear peak, even
+     * with a speech-band filter. A reading that can be that wrong must not move cues,
+     * and it must not retract the sync warning. [Quality.episodeAwareSync] keeps the
+     * nudge off results whose episode nothing confirmed.
      */
     internal fun withVadObservation(result: SubtitleResult, aligned: VadSync.SyncResult): SubtitleResult {
         val confPct = (aligned.confidence * 100).toInt()
-        // [aligned] carries the offset and the scale on purpose. Taking only a number
-        // would leave this function unable to apply them, which reads as safe and is
-        // not: the application would simply move back to the caller, out from under the
-        // test that checks no timestamp moved. Everything a reading could do has to be
-        // reachable from here, so that refusing to do it is what the test observes.
         return result.copy(
             qualityScore = Quality.episodeAwareSync(result.qualityScore, confPct, result.episodeVerified)
         )
@@ -713,7 +716,11 @@ object PipelineRunner {
             val consent = CompletableDeferred<Boolean>()
             whisperConsent = consent
             _whisperConsentNeeded.value = true
-            val allowed = consent.await()
+            val allowed = withTimeoutOrNull(WHISPER_CONSENT_TIMEOUT_MS) { consent.await() } ?: run {
+                _whisperConsentNeeded.value = false
+                log(LogLevel.WARN, L10n.t(R.string.log_whisper_no_answer))
+                false
+            }
             if (!allowed) {
                 log(LogLevel.WARN, L10n.t(R.string.log_whisper_denied))
                 return null
@@ -787,9 +794,12 @@ object PipelineRunner {
      * still untranslated after two passes those cues stay in the source language,
      * and we only return null when nothing translated at all.
      */
-    private suspend fun translateSubtitle(sub: DownloadedSubtitle, release: Release): SubtitleResult? {
+    private suspend fun translateSubtitle(sub: DownloadedSubtitle, release: Release): Translation {
         val cues = SyncEngine.parseSrt(sub.content)
-        if (cues.isEmpty()) return null
+        if (cues.isEmpty()) {
+            log(LogLevel.WARN, L10n.t(R.string.log_cues_unreadable, sub.fileName.take(70)))
+            return Translation(null)
+        }
         Log.d("SubFlow", "=== TRANSLATION START ===")
         Log.d("SubFlow", "Source lang: ${sub.language} | cues: ${cues.size} | dict: ${MegaDictionary.size} entries")
         val post = PostProcessor(release.targetLang)
@@ -803,6 +813,65 @@ object PipelineRunner {
         // true once the sanitize repair has actually rewritten a line somewhere in this
         // file. backs the uncensored badge, so it is measured, never assumed.
         var toneHardened = false
+        val providerNotes = HashSet<String>()
+        val llmBatch = BooleanArray(batches.size)
+        var llmProvider: String? = null
+
+        if (sub.language != release.targetLang && LlmTranslator.available()) {
+            var context = emptyList<Pair<String, String>>()
+            val groups = batches.indices.chunked(LlmTranslator.CHUNK_BATCHES)
+            for ((gi, group) in groups.withIndex()) {
+                setProgress(0.75f + 0.15f * (gi.toFloat() / groups.size))
+                log(LogLevel.INFO, L10n.t(R.string.log_llm_progress, gi + 1, groups.size))
+                val lines = group.flatMap { batches[it] }.map { it.text.replace('\n', ' ') }
+                val chunk = LlmTranslator.translateChunk(lines, context, sub.language, release.targetLang) { msg ->
+                    if (providerNotes.add(msg)) log(LogLevel.INFO, msg)
+                }
+                if (chunk == null) {
+                    if (LlmTranslator.available()) continue else break
+                }
+                if (providerNotes.add("llm:" + chunk.provider)) {
+                    log(LogLevel.INFO, L10n.t(R.string.log_translate_provider, chunk.provider))
+                }
+                val out = chunk.lines.toMutableList()
+                val flagged = chunk.flagged.keys.sorted()
+                if (flagged.isNotEmpty()) {
+                    val flaggedSource = flagged.map { lines[it] }
+                    val masked = HonorificMask.mask(flaggedSource)
+                    val fallback = TranslationEngine.translateLines(
+                        masked.lines, sub.language, release.targetLang, unhealthyProviders
+                    ) { msg -> if (providerNotes.add(msg)) log(LogLevel.INFO, msg) }
+                    if (fallback != null) {
+                        val unmasked = unmaskBatch(masked, fallback.lines, flaggedSource) { lost ->
+                            TranslationEngine.translateLines(lost, sub.language, release.targetLang, unhealthyProviders) { }?.lines
+                        }
+                        val dict = if (release.targetLang == "tr") MegaDictionary.apply(unmasked.lines, flaggedSource) else unmasked.lines
+                        val processed = post.processBatch(flaggedSource, dict).lines
+                        flagged.forEachIndexed { k, i -> if (k !in unmasked.untranslated) out[i] = processed[k] }
+                        log(LogLevel.INFO, L10n.t(R.string.log_llm_flagged, flagged.size))
+                    } else {
+                        log(LogLevel.WARN, L10n.t(R.string.log_llm_flagged_kept, flagged.size))
+                    }
+                }
+                var offset = 0
+                for (bi in group) {
+                    val size = batches[bi].size
+                    val linesForBatch = out.subList(offset, offset + size).map { line ->
+                        if (release.targetLang == "tr") runCatching { Localize.godToTanri(line) }.getOrDefault(line) else line
+                    }
+                    batchResults[bi] = linesForBatch
+                    partialUntranslated[bi] = batches[bi].indices.count { k ->
+                        val src = batches[bi][k].text.replace('\n', ' ')
+                        val dst = linesForBatch[k]
+                        src.isNotBlank() && LlmTranslator.looksUntranslated(src, dst)
+                    }
+                    llmBatch[bi] = true
+                    offset += size
+                }
+                llmProvider = chunk.provider
+                context = lines.takeLast(6).zip(out.takeLast(6))
+            }
+        }
 
         // two passes: batches that fail the first are retried on the second,
         // a rate-limited provider may have recovered by then
@@ -824,8 +893,8 @@ object PipelineRunner {
                 val mt = TranslationEngine.translateLines(
                     masked.lines, sub.language, release.targetLang, unhealthyProviders
                 ) { msg ->
-                    if (bi == 0 && pass == 1) log(LogLevel.INFO, msg)
-                } ?: continue
+                    if (providerNotes.add(msg)) log(LogLevel.INFO, msg)
+                } ?: break
                 if (bi == 0) Log.d("SubFlow", "Raw MT sample: ${mt.lines.firstOrNull()?.take(80)}")
 
                 val unmasked = unmaskBatch(masked, mt.lines, sourceLines) { lostLines ->
@@ -838,14 +907,15 @@ object PipelineRunner {
 
                 // register-restoration dictionary is target-language specific
                 val dictApplied =
-                    if (release.targetLang == "tr") MegaDictionary.apply(unmasked.lines) else unmasked.lines
+                    if (release.targetLang == "tr") MegaDictionary.apply(unmasked.lines, sourceLines) else unmasked.lines
                 if (bi == 0) Log.d("SubFlow", "Post-dict sample: ${dictApplied.firstOrNull()?.take(80)}")
 
                 var processed = post.processBatch(sourceLines, dictApplied)
                 if (processed.retrySuggested) {
                     // nonsense, retry with a different provider (same one repeats the result)
                     val retry = TranslationEngine.translateLines(
-                        masked.lines, sub.language, release.targetLang, unhealthyProviders, avoid = mt.provider
+                        masked.lines, sub.language, release.targetLang, unhealthyProviders,
+                        avoid = setOf(mt.provider, "MyMemory")
                     ) { }
                     val retryUnmasked = retry?.let {
                         unmaskBatch(masked, it.lines, sourceLines) { lostLines ->
@@ -856,7 +926,7 @@ object PipelineRunner {
                     }
                     if (retryUnmasked != null) {
                         val retryLines = retryUnmasked.lines
-                        val retryDict = if (release.targetLang == "tr") MegaDictionary.apply(retryLines) else retryLines
+                        val retryDict = if (release.targetLang == "tr") MegaDictionary.apply(retryLines, sourceLines) else retryLines
                         val reprocessed = post.processBatch(sourceLines, retryDict)
                         if (!reprocessed.retrySuggested) {
                             processed = reprocessed
@@ -882,14 +952,11 @@ object PipelineRunner {
             unhealthyProviders.clear()
         }
 
-        // always deliver. if some batches couldn't be translated, keep the ones that
-        // did and leave the rest in the source language rather than drop the whole
-        // file. only give up when nothing translated at all.
+        // a file with cues left in the source language is not delivered: it would claim
+        // to be a translation it is not. the caller stops trying further candidates,
+        // since the providers, not the source file, are what failed.
         val failed = batchResults.count { it == null }
-        if (failed == batches.size) {
-            log(LogLevel.ERROR, L10n.t(R.string.log_translate_all_down))
-            return null
-        }
+        if (failed == batches.size) return Translation(null, servicesDown = true)
         if (failed > 0) log(LogLevel.WARN, L10n.t(R.string.log_batches_failed, failed))
 
         // cues that stay in the source language. batches differ in size (the last one is
@@ -899,6 +966,10 @@ object PipelineRunner {
             batches.filterIndexed { bi, _ -> batchResults[bi] == null }.sumOf { it.size } +
                 batches.indices.sumOf { bi -> if (batchResults[bi] == null) 0 else partialUntranslated[bi] }
         val untranslatedPct = Quality.untranslatedPercent(untranslatedCues, cues.size)
+        if (untranslatedCues > 0) {
+            log(LogLevel.ERROR, L10n.t(R.string.log_translation_incomplete, untranslatedCues, cues.size, untranslatedPct))
+            return Translation(null, servicesDown = true)
+        }
 
         // final grammar stage: singular/plural address fix (SUBFLOW_LANGUAGE_RULES 3.2).
         // one ordered pass so the scene tracker sees every cue exactly once. TR only.
@@ -908,7 +979,10 @@ object PipelineRunner {
             val lines = batchResults[bi]
             batch.forEachIndexed { i, cue ->
                 var text = lines?.getOrElse(i) { cue.text } ?: cue.text
-                if (addressTracker != null) {
+                if (addressTracker != null && llmBatch[bi]) {
+                    addressTracker.next(cue.text)
+                    text = runCatching { StutterPreserver.apply(cue.text, text) }.getOrDefault(text)
+                } else if (addressTracker != null) {
                     // read honorific / "you all" / stutter cues off the source, fix the TR line
                     val addressee = addressTracker.next(cue.text)
                     text = runCatching {
@@ -920,7 +994,7 @@ object PipelineRunner {
                         StutterPreserver.apply(cue.text, t)                // 2.1 stutter
                     }.getOrDefault(text)
                 }
-                translated += cue.copy(text = text)
+                translated += cue.copy(text = SyncEngine.reflow(cue.text, text))
             }
         }
 
@@ -930,15 +1004,16 @@ object PipelineRunner {
         // every quality layer above is gated on "tr" (SUBFLOW_LANGUAGE_RULES 8.1), so any
         // other target language leaves here as raw provider output. It must not be
         // labelled "post-processor": that stage did not run for it.
-        val postProcessed = release.targetLang == "tr"
+        val postProcessed = release.targetLang == "tr" || llmProvider != null
         val fromWhisper = sub.sourceName.contains("Whisper")
         val method = when {
+            llmProvider != null -> L10n.t(R.string.log_method_llm, llmProvider!!, sub.language.uppercase(), release.targetLang.uppercase())
             fromWhisper && postProcessed -> L10n.t(R.string.log_method_whisper)
             fromWhisper -> L10n.t(R.string.log_method_whisper_raw)
             postProcessed -> L10n.t(R.string.log_method_mt, sub.language.uppercase(), release.targetLang.uppercase())
             else -> L10n.t(R.string.log_method_mt_raw, sub.language.uppercase(), release.targetLang.uppercase())
         }
-        return SubtitleResult(
+        return Translation(SubtitleResult(
             fileName = sub.fileName,
             content = content,
             sourceName = sub.sourceName,
@@ -966,6 +1041,8 @@ object PipelineRunner {
             untranslatedPct = untranslatedPct,
             rawMachineTranslation = !postProcessed,
             episodeVerified = sub.episodeVerified
-        )
+        ))
     }
+
+    private class Translation(val result: SubtitleResult?, val servicesDown: Boolean = false)
 }

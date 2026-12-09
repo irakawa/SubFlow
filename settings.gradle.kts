@@ -11,6 +11,9 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven("https://dl.frostwire.com/maven") {
+            content { includeGroup("com.frostwire") }
+        }
     }
 }
 

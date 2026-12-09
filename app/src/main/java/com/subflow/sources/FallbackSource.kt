@@ -16,7 +16,11 @@ class FallbackSource : SubtitleSource {
     override val name = "Fallback (Reddit/Telegram/Wayback)"
     override val tier = 3
 
+    private var searched = false
+
     override suspend fun search(release: Release, log: suspend (String) -> Unit): List<SubtitleCandidate> {
+        if (searched) return emptyList()
+        searched = true
         val out = mutableListOf<SubtitleCandidate>()
 
         // reddit json search
@@ -29,7 +33,7 @@ class FallbackSource : SubtitleSource {
             "${release.title} ${release.targetLangName.lowercase()} subtitle", "UTF-8"
         )
         val reddit = Net.getString(
-            "https://www.reddit.com/r/$subreddit/search.json?q=$q&restrict_sr=0&limit=5",
+            "https://www.reddit.com/r/$subreddit/search.json?q=$q&restrict_sr=1&limit=5",
             mapOf("User-Agent" to "subflow/1.0")
         )
         if (reddit != null) {
@@ -63,7 +67,7 @@ class FallbackSource : SubtitleSource {
                     if (url.isNotBlank()) {
                         out += SubtitleCandidate(
                             sourceName = "WaybackMachine",
-                            title = "Archive: ${target.substringBefore('/')}",
+                            title = "${release.title} — Archive: ${target.substringBefore('/')}",
                             language = release.targetLang, pageUrl = url, score = 1
                         )
                     }
@@ -78,7 +82,7 @@ class FallbackSource : SubtitleSource {
                 java.net.URLEncoder.encode(release.title, "UTF-8")) ?: continue
             if (html.contains(release.title, ignoreCase = true)) {
                 out += SubtitleCandidate(
-                    sourceName = "Telegram", title = "t.me/$ch match",
+                    sourceName = "Telegram", title = "${release.title} — t.me/$ch",
                     language = release.targetLang, pageUrl = "https://t.me/s/$ch", score = 1
                 )
             }

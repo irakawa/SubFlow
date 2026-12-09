@@ -42,9 +42,9 @@ import org.json.JSONObject
 data class InputForm(
     val title: String = "",
     val type: ContentType = ContentType.SERIES,
-    val format: String = "WEB-DL",
-    val codec: String = "x264",
-    val audio: String = "DDP5.1",
+    val format: String = "",
+    val codec: String = "",
+    val audio: String = "",
     val extraTags: String = "",
     val httpUrl: String = "",
     val season: String = "",
@@ -52,6 +52,8 @@ data class InputForm(
     // season mode runs episode..episodeEnd in one search
     val seasonMode: Boolean = false,
     val episodeEnd: String = "",
+    val year: String = "",
+    val releaseGroup: String = "",
     val fileName: String? = null,
     val fileSize: Long? = null,
     val torrentFiles: List<TorrentFile> = emptyList(),
@@ -91,15 +93,38 @@ private fun editDistance(a: String, b: String): Int {
     return prev[b.length]
 }
 
-class SearchViewModel(app: Application) : AndroidViewModel(app) {
+private const val MAX_TORRENT_BYTES = 10 * 1024 * 1024
+private const val FORM_KEY = "form"
+
+private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(64 * 1024)
+    while (out.size() < limit) {
+        val n = read(buf, 0, minOf(buf.size, limit - out.size()))
+        if (n < 0) break
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+class SearchViewModel(app: Application, private val saved: androidx.lifecycle.SavedStateHandle) : AndroidViewModel(app) {
 
     private val db = SubFlowDb.get(app)
 
     val history = db.historyDao().all()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _form = MutableStateFlow(InputForm(targetLang = AppSettings.defaultTargetLang))
+    private val _form = MutableStateFlow(
+        saved.get<String>(FORM_KEY)?.let { runCatching { SearchQueue.fromJson(JSONObject(it)) }.getOrNull() }
+            ?: InputForm(targetLang = AppSettings.defaultTargetLang)
+    )
     val form: StateFlow<InputForm> = _form.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            _form.collect { saved[FORM_KEY] = SearchQueue.toJson(it).toString() }
+        }
+    }
 
     // title autocomplete suggestions ("youjo" -> Youjo Senki / Saga of Tanya the Evil)
     private val _suggestions = MutableStateFlow<List<TitleSuggestion>>(emptyList())
@@ -137,8 +162,10 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         if (_updateDownloading.value) return
         _updateDownloading.value = true
         viewModelScope.launch {
-            val ok = ApkInstaller.downloadAndInstall(getApplication(), u.apkUrl)
-            if (!ok) _updateDownloading.value = false // failed, let them retry
+            if (!ApkInstaller.downloadAndInstall(getApplication(), u.apkUrl)) {
+                android.widget.Toast.makeText(getApplication(), com.subflow.R.string.update_failed, android.widget.Toast.LENGTH_LONG).show()
+            }
+            _updateDownloading.value = false
         }
     }
 
@@ -180,6 +207,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     // switching to a different show clears the old episode/edition, otherwise a stale
     // season/episode from an earlier search carries over and rejects the new one
     fun onTitleChanged(v: String) {
+        if (v == _form.value.title) return
         _form.value =
             if (isDifferentShow(_form.value.title, v))
                 // different show, start clean but keep the cross-show prefs (type + lang)
@@ -216,7 +244,11 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _suggestions.value = emptyList()
         val cur = _form.value
         val keepType = cur.type == ContentType.ANIME || cur.type == ContentType.DONGHUA
-        _form.value = cur.copy(title = s.title, type = if (keepType) cur.type else s.type)
+        val type = if (keepType) cur.type else s.type
+        _form.value = cur.copy(
+            title = s.title, type = type,
+            year = if (type == ContentType.FILM) s.year?.toString().orEmpty() else cur.year
+        )
     }
 
     fun clearSuggestions() {
@@ -266,6 +298,8 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
             episode = release.episode?.toString() ?: base.episode,
             episodeEnd = base.episodeEnd,
             seasonMode = base.seasonMode,
+            year = release.year?.toString() ?: base.year,
+            releaseGroup = release.releaseGroup ?: base.releaseGroup,
             fileName = release.fileName ?: base.fileName,
             autoFillStamp = System.currentTimeMillis()  // trigger the fill animation
         )
@@ -298,10 +332,16 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     fun applyTorrent(uri: Uri, fromShare: Boolean = false) {
         if (fromShare) _pendingShareNav.value = true
         viewModelScope.launch {
-            val bytes = try {
-                getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            } catch (e: Exception) { null } ?: return@launch
-            val info = TorrentParser.parse(bytes) ?: return@launch
+            val info = withContext(Dispatchers.IO) {
+                try {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                        val bytes = input.readNBytesCompat(MAX_TORRENT_BYTES + 1)
+                        if (bytes.size > MAX_TORRENT_BYTES) null else TorrentParser.parse(bytes)
+                    }
+                } catch (e: Exception) {
+                    null
+                }
+            } ?: return@launch
             val videoFiles = info.files.filter {
                 it.path.endsWith(".mkv", true) || it.path.endsWith(".mp4", true) || it.path.endsWith(".avi", true)
             }.ifEmpty { info.files }
@@ -327,11 +367,11 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _episodePicker.value = emptyList()
     }
 
-    fun buildRelease(): Release = buildRelease(_form.value)
-
     fun buildRelease(f: InputForm): Release {
         return Release(
             title = f.title.trim(),
+            year = if (f.type == ContentType.FILM) f.year.toIntOrNull() else null,
+            releaseGroup = f.releaseGroup.trim().ifBlank { null },
             season = f.season.toIntOrNull(),
             episode = f.episode.toIntOrNull(),
             type = f.type,
@@ -602,6 +642,8 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
                 audio = j.optString("audio"),
                 extraTags = j.optString("tags"),
                 httpUrl = j.optString("httpUrl"),
+                year = posInt("year"),
+                releaseGroup = j.optString("releaseGroup"),
                 targetLang = j.optString("targetLang", "tr")
             )
         }, start = ::startPipeline)

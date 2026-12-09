@@ -65,8 +65,6 @@ class PostProcessor(private val targetLang: String = "tr") {
         Regex("\\s{2,}") to " ",
         Regex("\\s+([,.!?;:])") to "$1",
         Regex("([,.!?;:])(\\p{L})") to "$1 $2",
-        // word duplications
-        Regex("\\b(\\p{L}+) \\1\\b", RegexOption.IGNORE_CASE) to "$1",
         // leftover English quotes
         Regex("''") to "\"",
         // "bir bir" repetition
@@ -79,9 +77,6 @@ class PostProcessor(private val targetLang: String = "tr") {
     private val verbFixes: Map<String, String> = mapOf(
         "yapmak zorundayım gitmek" to "gitmek zorundayım",
         "istiyorum gitmek" to "gitmek istiyorum",
-        "sahip değilim" to "bende yok",
-        "sahip misin" to "sende var mı",
-        "sahip olmak istiyorum" to "istiyorum",
         "alabilir miyim bir" to "bir şey alabilir miyim:",
         "yapabilirim yardım" to "yardım edebilirim",
         "değil mi öyle" to "öyle değil mi"

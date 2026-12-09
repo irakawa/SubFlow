@@ -30,8 +30,8 @@ object ImdbLookup {
         val bucket = name.firstOrNull { it.isLetterOrDigit() } ?: return null
         // endpoint wants %20 for spaces, not URLEncoder's '+'
         val q = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
-        val body = Net.getString("https://v2.sg.media-imdb.com/suggestion/$bucket/$q.json")
-        val id = body?.let { parse(it, year) }
+        val body = Net.getString("https://v2.sg.media-imdb.com/suggestion/$bucket/$q.json") ?: return null
+        val id = parse(body, title, year)
         cache[key] = id ?: MISS
         return id
     }
@@ -60,16 +60,16 @@ object ImdbLookup {
         return out.distinctBy { it.title.lowercase() }.take(7)
     }
 
-    private fun parse(body: String, year: Int?): String? {
+    private fun parse(body: String, title: String, year: Int?): String? {
         val arr = runCatching { JSONObject(body).optJSONArray("d") }.getOrNull() ?: return null
-        var firstTitle: String? = null
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("id")
-            if (!id.startsWith("tt")) continue // nm ids are people, skip
-            if (year != null && o.optInt("y", -1) == year) return id // exact year wins
-            if (firstTitle == null) firstTitle = id
-        }
-        return firstTitle
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+            .filter { it.optString("id").startsWith("tt") } // nm ids are people, skip
+            .map { o ->
+                val similarity = com.subflow.pipeline.ContentIdentity.fuzzyMatch(title, o.optString("l"))
+                val yearHit = year != null && o.optInt("y", -1) == year
+                Triple(o.optString("id"), similarity, yearHit)
+            }
+            .filter { (_, similarity, yearHit) -> similarity >= if (yearHit) 0.4f else 0.6f }
+            .maxByOrNull { (_, similarity, yearHit) -> similarity + if (yearHit) 1f else 0f }?.first
     }
 }

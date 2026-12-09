@@ -14,6 +14,8 @@ class Addic7edSource : SubtitleSource {
     override val name = "Addic7ed"
     override val tier = 1
 
+    override val trustsOwnLanguageTag: Boolean get() = true
+
     private val base = "https://www.addic7ed.com"
 
     override fun prefers(release: Release) = release.type == ContentType.SERIES

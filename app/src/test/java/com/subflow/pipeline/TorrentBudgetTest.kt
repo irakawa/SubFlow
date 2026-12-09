@@ -22,11 +22,11 @@ class TorrentBudgetTest {
     }
 
     @Test
-    fun `the ceiling is hundreds of megabytes, not hundreds of bytes`() {
+    fun `the ceiling is between 64 MB and 4 GB, not a units slip`() {
         // a units slip here either disables the cap or aborts every single attempt,
         // and both fail quietly
         assertTrue(TorrentSubtitle.MAX_DOWNLOAD_BYTES > 64L * 1024 * 1024)
-        assertTrue(TorrentSubtitle.MAX_DOWNLOAD_BYTES <= 512L * 1024 * 1024)
+        assertTrue(TorrentSubtitle.MAX_DOWNLOAD_BYTES <= 4096L * 1024 * 1024)
     }
 
     @Test

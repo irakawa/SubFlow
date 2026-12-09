@@ -4,7 +4,9 @@ import com.subflow.models.LangCatalog
 import com.subflow.models.Release
 import com.subflow.models.SubtitleCandidate
 import com.subflow.pipeline.ContentIdentity
+import com.subflow.R
 import com.subflow.utils.ImdbLookup
+import com.subflow.utils.L10n
 import com.subflow.utils.Net
 
 /**
@@ -15,6 +17,8 @@ import com.subflow.utils.Net
 class OpenSubtitlesOrgSource : SubtitleSource {
     override val name = "OpenSubtitles.org"
     override val tier = 1
+
+    override val trustsOwnLanguageTag: Boolean get() = true
 
     // unknown agents get a 415 "Disabled user agent"
     private val ua = "VLSub 0.10.2"
@@ -101,7 +105,7 @@ class OpenSubtitlesOrgSource : SubtitleSource {
         if (epsInSeason.isNotEmpty()) {
             val maxEp = epsInSeason.max()
             return if (e > maxEp)
-                "'${release.title}' ${s}. sezonunda $maxEp bölüm var. Aradığınız ${e}. bölüm mevcut değil."
+                L10n.t(R.string.hint_episode_out_of_range, release.title, s, maxEp, e)
             else null // episode is in range, the miss is something else
         }
 
@@ -111,7 +115,7 @@ class OpenSubtitlesOrgSource : SubtitleSource {
         if (seasons.isEmpty()) return null
         val maxSeason = seasons.max()
         return if (s > maxSeason)
-            "'${release.title}' dizisinin $maxSeason sezonu var. Aradığınız ${s}. sezon mevcut değil."
+            L10n.t(R.string.hint_season_out_of_range, release.title, maxSeason, s)
         else null
     }
 
@@ -198,10 +202,13 @@ class OpenSubtitlesOrgSource : SubtitleSource {
         Regex("<name>$key</name>\\s*<value>\\s*(?:<string>([^<]*)</string>|<string\\s*/>)")
 
     private fun field(xml: String, key: String): List<String> =
-        fieldRegex(key).findAll(xml).map { it.groupValues[1] }.toList()
+        fieldRegex(key).findAll(xml).map { unescape(it.groupValues[1]) }.toList()
 
     private fun member(xml: String, key: String): String? =
-        fieldRegex(key).find(xml)?.groupValues?.get(1)
+        fieldRegex(key).find(xml)?.groupValues?.get(1)?.let { unescape(it) }
+
+    private fun unescape(s: String) =
+        s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 
     private fun xmlEscape(s: String) =
         s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

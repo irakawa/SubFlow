@@ -10,6 +10,8 @@ class SubtitlecatSource : SubtitleSource {
     override val name = "Subtitlecat"
     override val tier = 3
 
+    override val machineTranslatesTargets: Boolean get() = true
+
     private val base = "https://www.subtitlecat.com"
 
     override suspend fun search(release: Release, log: suspend (String) -> Unit): List<SubtitleCandidate> {

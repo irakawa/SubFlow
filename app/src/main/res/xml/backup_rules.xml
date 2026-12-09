@@ -12,4 +12,6 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="subflow_api_keys.xml" />
+    <exclude domain="file" path="ggml-base.bin" />
+    <exclude domain="file" path="ggml-base.bin.part" />
 </full-backup-content>

@@ -20,14 +20,7 @@ object MegaDictionary {
             val json = context.assets.open("mega_dictionary.json")
                 .bufferedReader()
                 .readText()
-            val parsed = JSONObject(json)
-            entries = parsed.keys().asSequence()
-                .map { key -> key to parsed.getString(key) }
-                .sortedByDescending { it.first.length } // longest phrase wins
-                .map { (key, value) ->
-                    Regex("\\b${Regex.escape(key)}\\b", RegexOption.IGNORE_CASE) to value
-                }
-                .toList()
+            load(json)
             Log.d("SubFlow", "Mega Dictionary loaded: ${entries.size} entries")
         } catch (e: Exception) {
             Log.e("SubFlow", "Mega Dictionary FAILED to load: ${e.message}")
@@ -36,17 +29,36 @@ object MegaDictionary {
 
     val size: Int get() = entries.size
 
-    fun apply(lines: List<String>): List<String> {
+    internal fun load(json: String) {
+        val parsed = JSONObject(json)
+        entries = parsed.keys().asSequence()
+            .map { key -> key to parsed.getString(key) }
+            .sortedByDescending { it.first.length } // longest phrase wins
+            .map { (key, value) ->
+                Regex("\\b${Regex.escape(key)}\\b", RegexOption.IGNORE_CASE) to value
+            }
+            .toList()
+    }
+
+    internal fun namesIn(source: String): Set<String> {
+        val words = source.split(Regex("[^\\p{L}\\p{N}']+")).filter { it.isNotBlank() }
+        val names = words.drop(1).filter { it.first().isUpperCase() }.toMutableSet()
+        if (words.isNotEmpty() && Regex("^\\W*${Regex.escape(words.first())}\\s*,").containsMatchIn(source)) names += words.first()
+        return names
+    }
+
+    fun apply(lines: List<String>, sourceLines: List<String> = emptyList()): List<String> {
         if (entries.isEmpty()) {
             Log.w("SubFlow", "Dictionary empty — apply skipped")
             return lines
         }
         var hits = 0
-        val result = lines.map { line ->
+        val result = lines.mapIndexed { i, line ->
+            val names = namesIn(sourceLines.getOrElse(i) { "" })
             var out = line
             for ((regex, replacement) in entries) {
                 if (regex.containsMatchIn(out)) {
-                    out = regex.replace(out, replacement)
+                    out = regex.replace(out) { m -> if (m.value in names) m.value else replacement }
                     hits++
                 }
             }

@@ -224,10 +224,10 @@ Türk atasözü/deyim/söyleyişi** kullanılır — uydurma/yapay bir
 "eşdeğer ifade" üretilmez.
 
 - Kaynaktaki ifade birebir/kelime kelime çevrilmez
-- MegaDictionary'de kaynak dil ifadesi → gerçek Türk atasözü/deyim
-  eşleşmesi olarak tutulur (uydurma değil, doğrulanmış kalıplar)
-- Eşleşme bulunamazsa, ContextEngine anlamca en yakın **gerçek**
-  söyleyiş biçimini arar — yeni bir ifade icat etmez
+- **Uygulama durumu:** Bu madde şu an bir hedeftir, kodda karşılığı
+  yoktur. `mega_dictionary.json` yalnızca argo/küfür karşılıklarını
+  tutar; atasözü/deyim eşleşmesi ve "en yakın söyleyiş" araması
+  yapan bir bileşen (`ContextEngine` diye anılan) yazılmamıştır
 - İddia: Türkçede, hangi dilde hangi durum/replik olursa olsun,
   buna anlamca ve duygu olarak denk düşen bir milli söyleyiş
   vardır — pipeline bunu bulmayı hedefler, bulamadığında en yakın
@@ -243,8 +243,10 @@ Türk atasözü/deyim/söyleyişi** kullanılır — uydurma/yapay bir
 
 - Özel isim, yetenek/büyü ismi, teknik terim ilk çevrildiği
   şekilde tüm bölüm/sezon boyunca sabit kalır (running glossary)
-- Tutarsızlık tespit edilirse (aynı terim farklı çevrilmiş)
-  SemanticValidator uyarı loglar
+- Glossary sabit bir sözlüktür (`SlangDictionary.jpToTr/cnToTr`):
+  kaynakta geçen terim, MT çevirmeden bıraktıysa sözlükteki karşılığıyla
+  yazılır. Tutarsızlığı tespit edip uyaran bir bileşen
+  (`SemanticValidator` diye anılan) yoktur
 
 ### 6.1 — Tanrı/Allah Terim Politikası
 
@@ -284,15 +286,30 @@ olarak değil.**
 Sıra iki aşamada işler: önce batch başına (25 cue), sonra dosyanın
 tamamı toplandıktan sonra tek geçişte.
 
+**Önce bağlama duyarlı çeviri (`LlmTranslator`).** Bir dil modeli
+erişilebilirse (Gemini anahtarı, yoksa anahtarsız Pollinations) 100'lük
+cue grupları önceki satırları bağlam olarak görerek çevrilir. İstem bu
+dokümanın kurallarını taşır: anlam ve ton, sansürsüzlük, onorifik,
+kekeleme, sen/siz'in sahneye göre seçimi, Tanrı politikası. Her satır
+kalite denetiminden geçer (boş/çevrilmemiş satır, İngilizce kalıntı,
+etiket ve onorifik kaybı, yumuşatılmış küfür, aşırı uzunluk); sorunlu
+satırlar gerekçesiyle modele geri gönderilir. Yapısal sorun kalırsa o
+satır aşağıdaki makine çevirisi hattıyla çevrilir. Model çıktısına
+GrammarFixer ve sözlük katmanları uygulanmaz (bu işleri model bağlamla
+yapar); kekeleme, Tanrı politikası ve satır düzeni uygulanır. Model
+kullanılamayan gruplar aşağıdaki hattan geçer.
+
 ```
 BATCH BAŞINA (TranslationEngine.BATCH_SIZE = 25 cue)
 
-Ham MT çıktısı       (sağlayıcı sırası: Google gtx → Google clients5
-    ↓                 → LibreTranslate → MyMemory; ilk cevap veren kazanır)
-MegaDictionary       (argo/küfür/terim sözlüğü + atasözü/deyim eşleşmeleri)
-    ↓
-PostProcessor        (biçimsel temizlik → glossary → özel isim koruma
-    ↓                 → sansür sertleştirme → anlamsızlık tespiti)
+HonorificMask.mask   (Madde 4: isim+onurifik çifti sağlayıcıya gitmeden
+    ↓                 token'a çevrilir, dönüşte geri konur)
+Ham MT çıktısı       (sağlayıcı sırası: DeepL (anahtar varsa) → Google gtx
+    ↓                 → Google clients5 → MyMemory; ilk geçerli cevap kazanır)
+MegaDictionary       (argo/küfür sözlüğü; kaynakta isim olarak geçen
+    ↓                 kelimeye dokunmaz)
+PostProcessor        (glossary → özel isim koruma → sansür sertleştirme
+    ↓                 → biçimsel temizlik → anlamsızlık tespiti)
     ↓                 anlamsız çıktı: farklı sağlayıcıyla bir kez yeniden dener
 Localize.godToTanri  (6.1 Tanrı/Allah terim politikası)
 
@@ -302,9 +319,13 @@ DOSYA GENELİNDE (cue sırasına göre tek geçiş)
 
 GrammarFixer.fix                (3.2 tekil/çoğul hitap)
     ↓
+GrammarFixer.fixPluralImperative (3.2 çoğul emir kipi)
+    ↓
 GrammarFixer.fixSurpriseParticle (3.3 gereksiz mı/mi)
     ↓
 StutterPreserver.apply          (2.1 kekeleme)
+    ↓
+SyncEngine.reflow               (çok satırlı/diyalog cue'ların satır düzeni)
     ↓
 FINAL .srt
 ```
@@ -317,12 +338,10 @@ FINAL .srt
 > öyle çalışmadı.
 
 > **Garanti ve sınırı:** Çevrilen her satır yukarıdaki katmanlardan geçer;
-> ham MT çıktısı doğrudan .srt'ye yazılmaz. Ancak iki pass sonunda hiç
-> çevrilemeyen batch'lerin cue'ları kaynak dilde kalır — bunlar atılmaz,
-> çünkü eksik bir dosya hiç dosya olmamasından iyidir. Bu durum gizlenmez:
-> oran `SubtitleResult.untranslatedPct` ile taşınır, puandan yüzde başına
-> bir puan düşülür (`Quality.withUntranslated`) ve arayüzde ayrı bir rozet
-> gösterilir.
+> ham MT çıktısı doğrudan .srt'ye yazılmaz. İki pass sonunda kaynak dilde
+> kalan tek bir cue bile varsa dosya **teslim edilmez**: yarım çeviri,
+> kendini çeviri diye sunan hatalı bir dosyadır. Kullanıcıya kaç satırın
+> çevrilemediği ve servislerin yanıt vermediği açıkça söylenir.
 
 ### 8.1 — İSTİSNA: Bu doküman yalnızca Türkçe hedef dil için geçerlidir
 

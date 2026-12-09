@@ -14,6 +14,8 @@ interface SubtitleSource {
     // only safe for single-language human sources, aggregators stay false.
     val trustsOwnLanguageTag: Boolean get() = false
 
+    val machineTranslatesTargets: Boolean get() = false
+
     suspend fun search(release: Release, log: suspend (String) -> Unit): List<SubtitleCandidate>
 }
 

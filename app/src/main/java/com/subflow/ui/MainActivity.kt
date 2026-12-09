@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         // nav route for widget/shortcut entry points
         const val EXTRA_NAV = "subflow_nav"
+        private val EXTERNAL_ROUTES = setOf("input", "favorites", "stats")
     }
 
     private val viewModel: SearchViewModel by viewModels()
@@ -63,7 +64,7 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= 33 &&
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
@@ -106,7 +107,7 @@ class MainActivity : ComponentActivity() {
     private fun handleNavIntent(intent: Intent?) {
         intent?.getStringExtra(EXTRA_NAV)?.let { route ->
             intent.removeExtra(EXTRA_NAV) // consume so it doesn't re-fire
-            viewModel.requestNav(route)
+            if (route in EXTERNAL_ROUTES) viewModel.requestNav(route)
         }
     }
 
@@ -115,6 +116,7 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != Intent.ACTION_SEND) return
         @Suppress("DEPRECATION")
         val uri: Uri = intent.getParcelableExtra(Intent.EXTRA_STREAM) ?: return
+        if (uri.scheme != "content") return
         val mime = intent.type ?: ""
         when {
             mime.startsWith("image/") -> viewModel.applyScreenshot(uri, fromShare = true)
@@ -181,6 +183,15 @@ fun SubFlowNavHost(viewModel: SearchViewModel) {
 
     val startDest = remember {
         if (Onboarding.isDone(context)) "home" else "onboarding"
+    }
+
+    LaunchedEffect(Unit) {
+        val route = navController.currentDestination?.route
+        if ((route == "progress" || route == "result") &&
+            viewModel.pipelineStatus.value == com.subflow.models.PipelineStatus.IDLE
+        ) {
+            navController.navigate("home") { popUpTo(0) { inclusive = true } }
+        }
     }
 
     NavHost(

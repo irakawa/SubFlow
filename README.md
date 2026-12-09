@@ -14,16 +14,24 @@ When no Turkish subtitle exists, it translates an English one itself.
 
 ## Features
 
-- Searches many keyless sources: OpenSubtitles.org, Addic7ed, AnimeTosho, Nyaa, Kitsunekko,
+- Searches many keyless sources: OpenSubtitles.org, Addic7ed, SubDL, Nyaa, Kitsunekko,
   Subtitlecat, YifySubtitles, Archive.org and others. Free OpenSubtitles.com / SubDL / SubSource
   keys are optional and widen coverage.
 - Resolves the title to its IMDb id, so it still finds subtitles indexed under a different name
   (e.g. an anime searched by its Japanese title).
 - Title autocomplete as you type.
-- Translates English subtitles to Turkish when that's all that exists.
-- Can pull a subtitle track out of a torrent without fetching the whole video: it downloads
-  only the pieces the subtitle track spans and deletes them afterwards. Read the
-  [Disclaimer](#disclaimer) before using this one.
+- Translates English subtitles to Turkish when that's all that exists. A context-aware language
+  model translates first (Gemini with a free key from Google AI Studio, otherwise the keyless
+  Pollinations endpoint, which is slower), and every line passes a quality check that sends bad
+  lines back for repair. Without a model, free machine translation runs, with an on-device
+  translator (ML Kit, no account or quota) as the last fallback; an optional DeepL key is used
+  first in that chain. The keyless model sometimes refuses violent or profane scenes; those parts
+  fall back to machine translation, so a Gemini key gives the most faithful, uncensored result.
+  Subtitle text is sent to whichever service translates it. A translation that could not be
+  finished is not delivered.
+- Can pull a subtitle track out of a torrent's video file. Reading the track means reading the
+  file, so this only runs on Wi-Fi and only for files up to 2 GB; the pieces are deleted
+  afterwards. Read the [Disclaimer](#disclaimer) before using this one.
 - On-device Whisper transcription as a last resort.
 - Screenshot, torrent and video inputs, season batches, timing nudge, preview player,
   backup and restore, a home-screen widget, and a few themes.
@@ -57,9 +65,9 @@ subtitle file.
 It does handle video in two places. Neither one fetches a video for you to keep, but both move
 video data onto your device, so decide for yourself before using them:
 
-- **Torrent subtitle extraction.** SubFlow joins the torrent's swarm, downloads the pieces of
-  the video file that the subtitle track spans, reads the track out of them, and deletes them
-  when it is finished. It never fetches the complete video. But video data does reach your
+- **Torrent subtitle extraction.** SubFlow joins the torrent's swarm, downloads the video file's
+  pieces as ffmpeg reads them, reads the subtitle track out, and deletes them when it is
+  finished. Files over 2 GB are skipped. But video data does reach your
   device, your IP address is visible to that swarm's peers and trackers, and BitTorrent is a
   sharing protocol: while the transfer is running, pieces you already hold can be uploaded to
   other peers. In several jurisdictions it is that upload, rather than the download, that

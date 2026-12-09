@@ -21,6 +21,7 @@ object WhisperEngine {
 
     const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
     const val MODEL_SIZE_MB = 148
+    private const val MODEL_SHA1 = "465707469ff3a37a2b9b8d8f89f2f99de7299dac"
 
     val nativeAvailable: Boolean by lazy {
         try {
@@ -54,6 +55,7 @@ object WhisperEngine {
                     if (!resp.isSuccessful) return@withContext false
                     val body = resp.body ?: return@withContext false
                     val total = body.contentLength().takeIf { it > 0 } ?: (MODEL_SIZE_MB * 1024L * 1024L)
+                    val digest = java.security.MessageDigest.getInstance("SHA-1")
                     body.byteStream().use { input ->
                         tmp.outputStream().use { output ->
                             val buf = ByteArray(256 * 1024)
@@ -62,13 +64,19 @@ object WhisperEngine {
                             while (input.read(buf).also { read = it } != -1) {
                                 coroutineContext.ensureActive() // if cancelled, don't keep pulling 150MB
                                 output.write(buf, 0, read)
+                                digest.update(buf, 0, read)
                                 done += read
                                 onProgress((done.toFloat() / total).coerceIn(0f, 1f))
                             }
                         }
                     }
+                    val sha1 = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (sha1 != MODEL_SHA1) {
+                        tmp.delete()
+                        return@withContext false
+                    }
                 }
-                tmp.renameTo(target)
+                tmp.renameTo(target).also { if (!it) tmp.delete() }
             } catch (e: CancellationException) {
                 // rethrow so the pipeline stays cancelled, not failed
                 tmp.delete()
@@ -153,6 +161,7 @@ object WhisperEngine {
      */
     private suspend fun runNative(modelPath: String, wavPath: String, budget: Int): ByteArray? =
         suspendCancellableCoroutine { cont ->
+            nativeResetAbort()
             val worker = Thread {
                 val out = try {
                     nativeTranscribe(modelPath, wavPath, budget)
@@ -174,4 +183,7 @@ object WhisperEngine {
     /** asks the running transcription to stop. safe to call when nothing is running. */
     @JvmStatic
     private external fun nativeRequestAbort()
+
+    @JvmStatic
+    private external fun nativeResetAbort()
 }

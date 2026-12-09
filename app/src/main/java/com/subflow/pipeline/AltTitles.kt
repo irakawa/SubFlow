@@ -41,8 +41,10 @@ object AltTitles {
             return emptyList()
         }
 
+        val ownWords = words(release.title)
         val titles = fetched
             .filter { it.isNotBlank() && !it.equals(release.title, ignoreCase = true) }
+            .filterNot { alt -> words(alt).let { it.isNotEmpty() && ownWords.containsAll(it) && it.size < ownWords.size } }
             .filter { latin(it) } // files are named in Latin script, skip CJK synonyms
             .distinctBy { it.lowercase() }
             .take(4)
@@ -50,6 +52,9 @@ object AltTitles {
         cache[key] = titles
         return titles
     }
+
+    private fun words(s: String): Set<String> =
+        stripAccents(s).lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotBlank() }.toSet()
 
     private fun latin(s: String): Boolean = s.count { it.code in 0x41..0x24F } > s.length / 2
 
@@ -80,7 +85,11 @@ object AltTitles {
             .put("query", "query(\$s:String){Media(search:\$s,type:ANIME){title{romaji english}synonyms}}")
             .put("variables", JSONObject().put("s", title))
             .toString()
-        val body = Net.postJson("https://graphql.anilist.co", query) ?: return emptyList()
+        val (body, error) = Net.postJsonDetailed("https://graphql.anilist.co", query)
+        if (body == null) {
+            if (error == "HTTP 404") return emptyList()
+            throw java.io.IOException(error)
+        }
         val media = JSONObject(body).optJSONObject("data")?.optJSONObject("Media") ?: return emptyList()
         val out = mutableListOf<String>()
         media.optJSONObject("title")?.let { t ->
@@ -95,7 +104,11 @@ object AltTitles {
 
     private suspend fun fromTvMaze(title: String): List<String> {
         val q = java.net.URLEncoder.encode(title, "UTF-8")
-        val body = Net.getString("https://api.tvmaze.com/singlesearch/shows?q=$q") ?: return emptyList()
+        val (body, error) = Net.getStringDetailed("https://api.tvmaze.com/singlesearch/shows?q=$q")
+        if (body == null) {
+            if (error == "HTTP 404") return emptyList()
+            throw java.io.IOException(error)
+        }
         val show = JSONObject(body)
         val out = mutableListOf<String>()
         show.optString("name").takeIf { it.isNotBlank() }?.let { out += it }

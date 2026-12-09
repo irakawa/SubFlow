@@ -115,7 +115,7 @@ private fun FavoriteRow(
                 )
             }
             TextButton(onClick = onRemove) {
-                Text(stringResource(R.string.close), color = SubFlowColors.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                Text(stringResource(R.string.unfollow), color = SubFlowColors.TextSecondary, style = MaterialTheme.typography.labelSmall)
             }
         }
     }

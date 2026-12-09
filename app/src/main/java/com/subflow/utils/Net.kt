@@ -1,12 +1,16 @@
 package com.subflow.utils
 
 import com.subflow.optimization.DeviceProfiler
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -70,166 +74,99 @@ object Net {
         if (waitMs > 0) delay(waitMs)
     }
 
-    // rate-limit hook for callers that build their own Request
-    suspend fun awaitRateLimit(url: String) = throttle(url)
+    private const val CALL_TIMEOUT_SEC = 45L
+    private const val MAX_TEXT_BYTES = 16 * 1024 * 1024
+    private const val MAX_FILE_BYTES = 32 * 1024 * 1024
 
-    suspend fun get(url: String, headers: Map<String, String> = emptyMap()): Response {
-        throttle(url)
-        return withContext(DeviceProfiler.ioDispatcher) {
-            val req = Request.Builder().url(url)
-                .header("User-Agent", USER_AGENT)
-                .apply { headers.forEach { (k, v) -> header(k, v) } }
-                .build()
-            client.newCall(req).execute()
+    private class TooLarge : IOException("response too large")
+
+    private fun request(url: String, headers: Map<String, String>, body: RequestBody? = null): Request =
+        Request.Builder().url(url)
+            .header("User-Agent", USER_AGENT)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .apply { if (body != null) post(body) }
+            .build()
+
+    val slowClient: OkHttpClient by lazy {
+        client.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
+    }
+
+    suspend fun <T> execute(
+        req: Request,
+        callTimeoutSec: Long = CALL_TIMEOUT_SEC,
+        httpClient: OkHttpClient = client,
+        read: (Response) -> T
+    ): T {
+        throttle(req.url.toString())
+        val call = httpClient.newCall(req)
+        call.timeout().timeout(callTimeoutSec, TimeUnit.SECONDS)
+        return suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    cont.resumeWith(runCatching { response.use(read) })
+                }
+            })
         }
     }
 
-    suspend fun getString(url: String, headers: Map<String, String> = emptyMap()): String? {
-        return try {
-            get(url, headers).use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
+    private fun Response.bodyBytes(max: Int): ByteArray {
+        val body = body ?: return ByteArray(0)
+        if (body.contentLength() > max) throw TooLarge()
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > max) throw TooLarge()
+                out.write(buf, 0, n)
             }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null
         }
+        return out.toByteArray()
     }
+
+    fun Response.bodyText(): String {
+        val bytes = bodyBytes(MAX_TEXT_BYTES)
+        val charset = body?.contentType()?.charset() ?: Charsets.UTF_8
+        return String(bytes, charset).removePrefix("\uFEFF")
+    }
+
+    private fun failure(e: Exception): String = (e as? TooLarge)?.message ?: e.javaClass.simpleName
+
+    private suspend fun <T> detailed(req: () -> Request, read: (Response) -> T): Pair<T?, String?> =
+        try {
+            execute(req()) { resp -> if (resp.isSuccessful) read(resp) to null else null to "HTTP ${resp.code}" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null to failure(e)
+        }
+
+    suspend fun getString(url: String, headers: Map<String, String> = emptyMap()): String? =
+        getStringDetailed(url, headers).first
 
     // like getString but returns why it failed (e.g. "HTTP 429") so the log isn't just a silent null
-    suspend fun getStringDetailed(url: String, headers: Map<String, String> = emptyMap()): Pair<String?, String?> {
-        return try {
-            get(url, headers).use { resp ->
-                if (resp.isSuccessful) resp.body?.string() to null
-                else null to "HTTP ${resp.code}"
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null to (e.javaClass.simpleName)
-        }
-    }
+    suspend fun getStringDetailed(url: String, headers: Map<String, String> = emptyMap()): Pair<String?, String?> =
+        detailed({ request(url, headers) }) { it.bodyText() }
 
     // POST variant of getStringDetailed
-    suspend fun postJsonDetailed(url: String, json: String, headers: Map<String, String> = emptyMap()): Pair<String?, String?> {
-        throttle(url)
-        return try {
-            withContext(DeviceProfiler.ioDispatcher) {
-                val body: RequestBody = json.toRequestBody("application/json".toMediaType())
-                val req = Request.Builder().url(url)
-                    .header("User-Agent", USER_AGENT)
-                    .apply { headers.forEach { (k, v) -> header(k, v) } }
-                    .post(body)
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) resp.body?.string() to null
-                    else null to "HTTP ${resp.code}"
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null to (e.javaClass.simpleName)
-        }
-    }
+    suspend fun postJsonDetailed(url: String, json: String, headers: Map<String, String> = emptyMap()): Pair<String?, String?> =
+        detailed({ request(url, headers, json.toRequestBody("application/json".toMediaType())) }) { it.bodyText() }
 
-    suspend fun getBytes(url: String, headers: Map<String, String> = emptyMap()): ByteArray? {
-        return try {
-            get(url, headers).use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.bytes()
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null
-        }
-    }
+    suspend fun getBytesDetailed(url: String, headers: Map<String, String> = emptyMap()): Pair<ByteArray?, String?> =
+        detailed({ request(url, headers) }) { it.bodyBytes(MAX_FILE_BYTES) }
 
     // xml post for legacy XML-RPC endpoints like OpenSubtitles.org
-    suspend fun postXml(url: String, xml: String, headers: Map<String, String> = emptyMap()): String? {
-        throttle(url)
-        return try {
-            withContext(DeviceProfiler.ioDispatcher) {
-                val body: RequestBody = xml.toRequestBody("text/xml; charset=utf-8".toMediaType())
-                val req = Request.Builder().url(url)
-                    .header("User-Agent", USER_AGENT)
-                    .apply { headers.forEach { (k, v) -> header(k, v) } }
-                    .post(body)
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) null else resp.body?.string()
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null
-        }
-    }
+    suspend fun postXml(url: String, xml: String, headers: Map<String, String> = emptyMap()): String? =
+        detailed({ request(url, headers, xml.toRequestBody("text/xml; charset=utf-8".toMediaType())) }) { it.bodyText() }.first
 
-    suspend fun postJson(url: String, json: String, headers: Map<String, String> = emptyMap()): String? {
-        throttle(url)
-        return try {
-            withContext(DeviceProfiler.ioDispatcher) {
-                val body: RequestBody = json.toRequestBody("application/json".toMediaType())
-                val req = Request.Builder().url(url)
-                    .header("User-Agent", USER_AGENT)
-                    .apply { headers.forEach { (k, v) -> header(k, v) } }
-                    .post(body)
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) null else resp.body?.string()
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    // returns raw bytes for binary downloads instead of decoding to a String
-    suspend fun postFormBytes(url: String, form: Map<String, String>, headers: Map<String, String> = emptyMap()): ByteArray? {
-        throttle(url)
-        return try {
-            withContext(DeviceProfiler.ioDispatcher) {
-                val fb = okhttp3.FormBody.Builder()
-                form.forEach { (k, v) -> fb.add(k, v) }
-                val req = Request.Builder().url(url)
-                    .header("User-Agent", USER_AGENT)
-                    .apply { headers.forEach { (k, v) -> header(k, v) } }
-                    .post(fb.build())
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) null else resp.body?.bytes()
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    suspend fun postForm(url: String, form: Map<String, String>, headers: Map<String, String> = emptyMap()): String? {
-        throttle(url)
-        return try {
-            withContext(DeviceProfiler.ioDispatcher) {
-                val fb = okhttp3.FormBody.Builder()
-                form.forEach { (k, v) -> fb.add(k, v) }
-                val req = Request.Builder().url(url)
-                    .header("User-Agent", USER_AGENT)
-                    .apply { headers.forEach { (k, v) -> header(k, v) } }
-                    .post(fb.build())
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) null else resp.body?.string()
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e // don't swallow cancellation
-        } catch (e: Exception) {
-            null
-        }
-    }
+    suspend fun postJson(url: String, json: String, headers: Map<String, String> = emptyMap()): String? =
+        postJsonDetailed(url, json, headers).first
 }

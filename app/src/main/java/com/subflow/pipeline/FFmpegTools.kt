@@ -46,12 +46,18 @@ object FFmpegTools {
     }
 
     // audio only, as 16 kHz mono wav for whisper.
-    suspend fun extractAudioFromHttp(httpUrl: String, outDir: File, onLog: suspend (String) -> Unit): File? {
+    suspend fun extractAudioFromHttp(
+        httpUrl: String,
+        outDir: File,
+        maxSeconds: Int? = null,
+        onLog: suspend (String) -> Unit
+    ): File? {
         if (!isSafeArg(httpUrl)) return null
         val out = File(outDir, "audio_16k.wav")
         out.delete()
         onLog(L10n.t(R.string.log_ffmpeg_audio_extract))
-        val cmd = "-y -i \"$httpUrl\" -vn -sn -ac 1 -ar 16000 -c:a pcm_s16le \"${out.absolutePath}\""
+        val limit = maxSeconds?.let { " -t $it" }.orEmpty()
+        val cmd = "-y -i \"$httpUrl\"$limit -vn -sn -ac 1 -ar 16000 -c:a pcm_s16le \"${out.absolutePath}\""
         val ok = execute(cmd)
         return if (ok && out.exists() && out.length() > 44) {
             onLog(L10n.t(R.string.log_ffmpeg_audio_ready, out.length() / (1024 * 1024)))
@@ -61,13 +67,6 @@ object FFmpegTools {
             onLog(L10n.t(R.string.log_ffmpeg_audio_fail))
             null
         }
-    }
-
-    // mux the subtitle into the mkv, stream copy, no re-encode.
-    suspend fun muxSubtitle(inputVideo: String, srtPath: String, outputPath: String): Boolean {
-        val cmd = "-y -i \"$inputVideo\" -i \"$srtPath\" -map 0 -map 1 -c copy -c:s srt " +
-            "-metadata:s:s:0 language=tur \"$outputPath\""
-        return execute(cmd)
     }
 
     // a real url never has a quote or newline, those could inject ffmpeg args.

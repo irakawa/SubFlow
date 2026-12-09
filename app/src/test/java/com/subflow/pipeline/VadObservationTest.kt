@@ -7,16 +7,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * VAD is an observer until its confidence statistic is fixed.
- *
- * overlapScore divides by the subtitle's own speech frames and never counts the audio
- * side, so its floor is the audio's speech density rather than zero, and align() takes
- * the maximum over ~18000 offsets against a fixed 0.55 gate. Measured on a 24-minute
- * timeline, a completely unrelated subtitle scores 0.595 at density 0.54 and 0.892 at
- * density 0.88 — the gate is a gate on density, not on agreement.
- *
- * So a reading must not rewrite timings and must not retract the one honest warning
- * the pipeline produces. It may still nudge the score, which is bounded to +1..+10.
+ * A VAD reading is an observation: energy-based speech detection reads music as speech,
+ * so no reading moves a cue or retracts the sync warning. The score nudge stays bounded
+ * to +1..+10.
  */
 class VadObservationTest {
 

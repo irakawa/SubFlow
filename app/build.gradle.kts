@@ -63,6 +63,7 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false // keep debug builds fast to compile
+            ndk { abiFilters += "x86_64" }
         }
         release {
             // R8 fully off. release runs the same code as debug, nothing gets stripped.
@@ -111,6 +112,10 @@ android {
     }
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -132,6 +137,7 @@ dependencies {
     ksp("androidx.room:room-compiler:2.6.1")
 
     implementation("com.google.mlkit:text-recognition:16.0.0") // SS OCR
+    implementation("com.google.mlkit:translate:17.0.3")
 
     // preview player: HTTP stream with the produced .srt side-loaded
     implementation("androidx.media3:media3-exoplayer:1.4.1")
@@ -151,9 +157,10 @@ dependencies {
 
     // bittorrent client. pulls a subtitle track from a torrent's MKV via on-demand
     // piece streaming, without downloading the whole video
-    implementation("com.frostwire:jlibtorrent:1.2.0.18")
-    implementation("com.frostwire:jlibtorrent-android-arm64:1.2.0.18")
-    implementation("com.frostwire:jlibtorrent-android-arm:1.2.0.18")
+    implementation("com.frostwire:jlibtorrent:1.2.19.0")
+    implementation("com.frostwire:jlibtorrent-android-arm64:1.2.19.0")
+    implementation("com.frostwire:jlibtorrent-android-arm:1.2.19.0")
+    debugImplementation("com.frostwire:jlibtorrent-android-x86_64:1.2.19.0")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -37,20 +37,28 @@ object TorrentParser {
         }
     }
 
+    private const val MAX_DEPTH = 64
+
     /** Minimal bencode decoder */
     private class Bencode(private val data: ByteArray) {
         private var pos = 0
+        private var depth = 0
 
         fun decode(): Any? = readValue()
 
         private fun readValue(): Any? {
             if (pos >= data.size) return null
-            return when (val c = data[pos].toInt().toChar()) {
-                'i' -> readInt()
-                'l' -> readList()
-                'd' -> readDict()
-                in '0'..'9' -> readBytes()
-                else -> throw IllegalArgumentException("bencode: unexpected '$c' at $pos")
+            if (++depth > MAX_DEPTH) throw IllegalArgumentException("bencode: nested too deep")
+            try {
+                return when (val c = data[pos].toInt().toChar()) {
+                    'i' -> readInt()
+                    'l' -> readList()
+                    'd' -> readDict()
+                    in '0'..'9' -> readBytes()
+                    else -> throw IllegalArgumentException("bencode: unexpected '$c' at $pos")
+                }
+            } finally {
+                depth--
             }
         }
 

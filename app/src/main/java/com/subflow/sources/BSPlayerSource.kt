@@ -6,8 +6,6 @@ import com.subflow.models.Release
 import com.subflow.models.SubtitleCandidate
 import com.subflow.utils.L10n
 import com.subflow.utils.Net
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 
@@ -23,7 +21,11 @@ class BSPlayerSource : SubtitleSource {
         "http://s2.api.bsplayer-subtitles.com/v1.php"
     )
 
+    private var searched = false
+
     override suspend fun search(release: Release, log: suspend (String) -> Unit): List<SubtitleCandidate> {
+        if (searched) return emptyList()
+        searched = true
         val hash = release.hash ?: run {
             log(L10n.t(R.string.log_hash_required, "BSPlayer"))
             return emptyList()
@@ -63,21 +65,10 @@ class BSPlayerSource : SubtitleSource {
 <ns1:$action>$innerXml</ns1:$action>
 </SOAP-ENV:Body>
 </SOAP-ENV:Envelope>"""
-        return try {
-            val mediaType = "text/xml; charset=utf-8".toMediaType()
-            val body = envelope.toRequestBody(mediaType)
-            val req = okhttp3.Request.Builder().url(endpoint)
-                .header("User-Agent", "BSPlayer/2.x (1022.12360)")
-                .header("SOAPAction", "\"$endpoint#$action\"")
-                .post(body).build()
-            Net.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e // bypasses Net.kt so it needs its own cancellation guard
-        } catch (e: Exception) {
-            null
-        }
+        return Net.postXml(
+            endpoint, envelope,
+            mapOf("User-Agent" to "BSPlayer/2.x (1022.12360)", "SOAPAction" to "\"$endpoint#$action\"")
+        )
     }
 
     private fun extract(xml: String, tag: String): String? =

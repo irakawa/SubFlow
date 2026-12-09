@@ -66,7 +66,7 @@ fun ProgressScreen(viewModel: SearchViewModel, onDone: () -> Unit, onCancel: () 
     val listState = rememberLazyListState()
 
     // auto-scroll as new logs arrive
-    LaunchedEffect(logs.size) {
+    LaunchedEffect(logs.lastOrNull()?.id) {
         if (logs.isNotEmpty()) listState.animateScrollToItem(logs.size - 1)
     }
     LaunchedEffect(status) {

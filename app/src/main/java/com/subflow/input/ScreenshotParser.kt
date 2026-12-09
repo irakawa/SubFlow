@@ -9,37 +9,43 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.coroutines.resume
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 // ML Kit OCR over a screenshot. bitmap gets recycled right after to keep memory down.
 object ScreenshotParser {
 
     suspend fun extractText(context: Context, uri: Uri): String {
-        val bitmap = loadBitmap(context, uri) ?: return ""
-        return try {
-            recognize(bitmap)
-        } finally {
-            bitmap.recycle()
-        }
+        val bitmap = withContext(Dispatchers.IO) { loadBitmap(context, uri) } ?: return ""
+        return recognize(bitmap, recycleAfter = true)
     }
 
-    suspend fun extractText(bitmap: Bitmap): String = recognize(bitmap)
+    private const val MAX_EDGE_PX = 2560
 
     private fun loadBitmap(context: Context, uri: Uri): Bitmap? = try {
         val source = ImageDecoder.createSource(context.contentResolver, uri)
-        ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             decoder.isMutableRequired = false
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > MAX_EDGE_PX) decoder.setTargetSampleSize((longest + MAX_EDGE_PX - 1) / MAX_EDGE_PX)
         }
     } catch (e: Exception) {
         try {
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val longest = maxOf(bounds.outWidth, bounds.outHeight)
+            val sample = if (longest > MAX_EDGE_PX) (longest + MAX_EDGE_PX - 1) / MAX_EDGE_PX else 1
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+            }
         } catch (e2: Exception) {
             null
         }
     }
 
-    private suspend fun recognize(bitmap: Bitmap): String =
+    private suspend fun recognize(bitmap: Bitmap, recycleAfter: Boolean = false): String =
         suspendCancellableCoroutine { cont ->
             val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             val image = InputImage.fromBitmap(bitmap, 0)
@@ -52,6 +58,7 @@ object ScreenshotParser {
                 }
                 .addOnCompleteListener {
                     recognizer.close() // prevent native resource leak
+                    if (recycleAfter) bitmap.recycle()
                 }
         }
 }

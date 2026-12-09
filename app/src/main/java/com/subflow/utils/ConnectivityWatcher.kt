@@ -64,7 +64,7 @@ object ConnectivityWatcher {
     private fun notifyQueueReady(context: Context, count: Int) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, context.getString(R.string.queue_run), NotificationManager.IMPORTANCE_DEFAULT)
+            NotificationChannel(CHANNEL_ID, context.getString(R.string.notif_channel_queue), NotificationManager.IMPORTANCE_DEFAULT)
         )
         val open = PendingIntent.getActivity(
             context, 0,

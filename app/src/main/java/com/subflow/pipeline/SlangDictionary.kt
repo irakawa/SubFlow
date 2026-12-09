@@ -170,7 +170,8 @@ object SlangDictionary {
     // mega_dictionary's own rendering for "goddamn" — it is harsh output, never a soft
     // marker, which is the contradiction this list used to carry both ways.
     private val strongTargetStems = listOf(
-        "siktir", "bok", "orospu", "piç", "kaltak", "şerefsiz", "yavşak", "sıçayım", "lanet"
+        "siktir", "bok", "orospu", "piç", "kaltak", "şerefsiz", "yavşak", "sıçayım", "lanet",
+        "sik", "sıçı", "sıçt", "sıçar", "sıçac", "amına", "amcık", "yarak", "pezevenk", "kahpe", "ibne"
     )
 
     // tokens that are also the opening of ordinary words: "göt" opens the whole "götür-"

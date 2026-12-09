@@ -38,5 +38,13 @@ object ApiKeys {
         get() = prefs?.getString("subsource", "") ?: ""
         set(v) { prefs?.edit()?.putString("subsource", v.trim())?.apply() }
 
+    var deepl: String
+        get() = prefs?.getString("deepl", "") ?: ""
+        set(v) { prefs?.edit()?.putString("deepl", v.trim())?.apply() }
+
+    var gemini: String
+        get() = prefs?.getString("gemini", "") ?: ""
+        set(v) { prefs?.edit()?.putString("gemini", v.trim())?.apply() }
+
     fun orNull(value: String): String? = value.ifBlank { null }
 }

@@ -26,7 +26,6 @@
 -keep class com.subflow.pipeline.MegaDictionary { *; }
 -keep class com.subflow.pipeline.SlangDictionary { *; }
 -keep class com.subflow.pipeline.TranslationEngine { *; }
--keep class com.subflow.pipeline.SubtitleMatcher { *; }
 -keep class com.subflow.pipeline.ContentIdentity { *; }
 -keep class com.subflow.pipeline.SubtitleCascade { *; }
 -keep class com.subflow.pipeline.LangDetect { *; }

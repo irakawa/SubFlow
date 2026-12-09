@@ -7,7 +7,6 @@ import com.subflow.data.CrashLog
 import com.subflow.data.SearchQueue
 import com.subflow.data.Stats
 import com.subflow.optimization.DeviceProfiler
-import com.subflow.optimization.MemoryManager
 import com.subflow.pipeline.MegaDictionary
 import com.subflow.ui.theme.SubFlowColors
 import com.subflow.utils.AppForeground
@@ -31,10 +30,5 @@ class SubFlowApp : Application() {
         Thread { MegaDictionary.load(this) }.apply { isDaemon = true }.start()
         AppForeground.register(this)
         ConnectivityWatcher.start(this)
-    }
-
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        MemoryManager.onTrimMemory(level)
     }
 }

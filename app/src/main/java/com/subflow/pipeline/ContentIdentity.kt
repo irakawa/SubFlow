@@ -163,10 +163,6 @@ object ContentIdentity {
             .count { cand -> releaseTokens.none { tokenMatches(cand, it) } }
     }
 
-    /** 2+ extra meaningful words, likely a different production. */
-    fun hasSuspiciousExtraTokens(candidateTitle: String, releaseTitle: String): Boolean =
-        extraTokenCount(candidateTitle, releaseTitle) >= 2
-
     /** candidate title with technical noise removed, for scoring. */
     private fun cleanTitle(raw: String): String =
         tokenize(raw)

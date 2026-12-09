@@ -20,7 +20,7 @@ object SyncEngine {
     // text group stops at a blank line, EOF, or the next cue header. that last case
     // rescues subs missing the blank separator between cues.
     private val cueRegex = Regex(
-        """(\d+)\s*\n(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*\n(.*?)(?=\n\s*\n|\n\d+\s*\n\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->|\Z)""",
+        """(?:(\d+)[ \t]*\n)?(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})[ \t]*-->[ \t]*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})[^\n]*\n(.*?)(?=\n[ \t]*\n|\n(?:\d+[ \t]*\n)?\d{1,2}:\d{2}:\d{2}[,.]\d{3}[ \t]*-->|\Z)""",
         RegexOption.DOT_MATCHES_ALL
     )
 
@@ -78,9 +78,13 @@ object SyncEngine {
             estimatedError = -first
         }
         // fix overlaps, endMs must never fall below startMs
+        fixed = fixed.sortedBy { it.startMs }
         fixed = fixed.mapIndexed { i, cue ->
-            if (i < fixed.size - 1 && cue.endMs > fixed[i + 1].startMs) {
-                cue.copy(endMs = maxOf(cue.startMs + 1, fixed[i + 1].startMs - 1))
+            val next = fixed.getOrNull(i + 1)
+            if (next != null && next.startMs > cue.startMs && cue.endMs > next.startMs &&
+                cue.endMs - next.startMs <= MAX_TRIMMED_OVERLAP_MS
+            ) {
+                cue.copy(endMs = maxOf(cue.startMs + 1, next.startMs - 1))
             } else cue
         }
 
@@ -95,6 +99,25 @@ object SyncEngine {
         } else null
 
         return SyncReport(renderSrt(fixed), matched, estimatedError, warning)
+    }
+
+    private const val MAX_LINE = 42
+    private const val MAX_TRIMMED_OVERLAP_MS = 500L
+    private val dialogueBreak = Regex("\\s+(?=-\\s*\\S)")
+
+    fun reflow(source: String, translated: String): String {
+        if (translated.contains('\n')) return translated
+        val sourceLines = source.lines().filter { it.isNotBlank() }
+        if (sourceLines.size > 1 && sourceLines.all { it.trimStart().startsWith("-") }) {
+            val parts = translated.split(dialogueBreak).map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size == sourceLines.size) return parts.joinToString("\n")
+        }
+        if (translated.length <= MAX_LINE) return translated
+        val mid = translated.length / 2
+        val cut = listOf(translated.lastIndexOf(' ', mid), translated.indexOf(' ', mid))
+            .filter { it > 0 }
+            .minByOrNull { kotlin.math.abs(it - mid) } ?: return translated
+        return translated.substring(0, cut).trimEnd() + "\n" + translated.substring(cut + 1).trimStart()
     }
 
     fun shift(content: String, offsetMs: Long): String {

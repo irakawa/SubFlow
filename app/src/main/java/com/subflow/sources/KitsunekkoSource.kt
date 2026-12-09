@@ -2,6 +2,7 @@ package com.subflow.sources
 
 import com.subflow.models.ContentType
 import com.subflow.models.Release
+import com.subflow.pipeline.ContentIdentity
 import com.subflow.models.SubtitleCandidate
 import com.subflow.utils.Net
 import org.jsoup.Jsoup
@@ -32,15 +33,14 @@ class KitsunekkoSource : SubtitleSource {
     }
 
     override suspend fun search(release: Release, log: suspend (String) -> Unit): List<SubtitleCandidate> {
+        if (release.type != ContentType.ANIME && release.type != ContentType.DONGHUA) return emptyList()
         val listing = topListing(base) ?: return emptyList()
         val doc = Jsoup.parse(listing, base)
-        val titleTokens = release.title.lowercase().split(' ').filter { it.length > 2 }
-        if (titleTokens.isEmpty()) return emptyList()
 
-        val dirLink = doc.select("a[href*=dirlist.php]").firstOrNull { a ->
-            val t = a.text().lowercase()
-            titleTokens.count { t.contains(it) } >= (titleTokens.size + 1) / 2
-        } ?: return emptyList()
+        val dirLink = doc.select("a[href*=dirlist.php]")
+            .filter { ContentIdentity.titleResembles(it.text(), release) }
+            .maxByOrNull { ContentIdentity.containment(it.text(), release) * 100 + ContentIdentity.matchScore(release, it.text()) }
+            ?: return emptyList()
 
         val dirHtml = Net.getString(dirLink.absUrl("href")) ?: return emptyList()
         val dirDoc = Jsoup.parse(dirHtml, base)
@@ -49,10 +49,9 @@ class KitsunekkoSource : SubtitleSource {
             val href = a.absUrl("href")
             val fname = a.text()
             val lower = fname.lowercase()
-            if (!lower.endsWith(".srt") && !lower.endsWith(".ass") && !lower.endsWith(".zip") && !lower.endsWith(".7z")) continue
-            if (lower.endsWith(".7z")) continue // 7z not supported
-            if (release.episode != null && !fname.contains("%02d".format(java.util.Locale.ROOT, release.episode)) &&
-                !Regex("\\b${release.episode}\\b").containsMatchIn(fname)
+            if (listOf(".srt", ".ass", ".zip", ".rar").none { lower.endsWith(it) }) continue
+            if (release.episode != null &&
+                ContentIdentity.extractEpisode(fname, release.type, release) != release.episode
             ) continue
             out += SubtitleCandidate(
                 sourceName = name, title = fname, language = "ja",

@@ -212,6 +212,15 @@ fun ReleaseInputScreen(viewModel: SearchViewModel, onStart: () -> Unit, onBack: 
         StaggeredField(index = 1, visibleCount = visibleFields) {
             Column {
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    if (form.type == ContentType.FILM) {
+                        Box(Modifier.weight(1f)) {
+                            FlatTextField(
+                                label = stringResource(R.string.field_year),
+                                value = form.year,
+                                onValueChange = { v -> viewModel.updateForm { it.copy(year = v.filter { c -> c.isDigit() }.take(4)) } }
+                            )
+                        }
+                    }
                     Box(Modifier.weight(1f)) {
                         FlatTextField(
                             label = stringResource(R.string.field_season),
@@ -290,20 +299,23 @@ fun ReleaseInputScreen(viewModel: SearchViewModel, onStart: () -> Unit, onBack: 
             }
         }
         StaggeredField(index = 3, visibleCount = visibleFields) {
-            DropdownField(label = stringResource(R.string.field_format), value = form.format, options = formatOptions) { v ->
-                viewModel.updateForm { it.copy(format = v) }
+            val unknown = stringResource(R.string.field_unknown)
+            DropdownField(label = stringResource(R.string.field_format), value = form.format.ifBlank { unknown }, options = listOf(unknown) + formatOptions) { v ->
+                viewModel.updateForm { it.copy(format = if (v == unknown) "" else v) }
             }
         }
         StaggeredField(index = 4, visibleCount = visibleFields) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Box(Modifier.weight(1f)) {
-                    DropdownField(label = stringResource(R.string.field_codec), value = form.codec, options = codecOptions) { v ->
-                        viewModel.updateForm { it.copy(codec = v) }
+                    val unknown = stringResource(R.string.field_unknown)
+                    DropdownField(label = stringResource(R.string.field_codec), value = form.codec.ifBlank { unknown }, options = listOf(unknown) + codecOptions) { v ->
+                        viewModel.updateForm { it.copy(codec = if (v == unknown) "" else v) }
                     }
                 }
                 Box(Modifier.weight(1f)) {
-                    DropdownField(label = stringResource(R.string.field_audio), value = form.audio, options = audioOptions) { v ->
-                        viewModel.updateForm { it.copy(audio = v) }
+                    val unknown = stringResource(R.string.field_unknown)
+                    DropdownField(label = stringResource(R.string.field_audio), value = form.audio.ifBlank { unknown }, options = listOf(unknown) + audioOptions) { v ->
+                        viewModel.updateForm { it.copy(audio = if (v == unknown) "" else v) }
                     }
                 }
             }

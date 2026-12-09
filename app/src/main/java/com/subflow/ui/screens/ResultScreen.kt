@@ -71,11 +71,18 @@ fun ResultScreen(
     onRetryFailed: () -> Unit = {}
 ) {
     val results by viewModel.results.collectAsState()
+    val leads by viewModel.leads.collectAsState()
+    val notice by viewModel.notice.collectAsState()
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val failedCount by viewModel.retryableFailedCount.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     var savedAll by remember { mutableStateOf<String?>(null) }
+    var offsets by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(HashMap<String, Long>()) }
+    fun keyOf(r: SubtitleResult) = "${r.episodeLabel}/${r.fileName}/${r.content.hashCode()}"
+    fun shifted(r: SubtitleResult): SubtitleResult =
+        offsets[keyOf(r)]?.takeIf { it != 0L }?.let { r.copy(content = SyncEngine.shift(r.content, it)) } ?: r
 
     // haptic buzz once when results first show
     LaunchedEffect(results.isNotEmpty()) {
@@ -114,9 +121,38 @@ fun ResultScreen(
                 // key by content identity, not index, so card state can't attach to the wrong subtitle on reorder
                 itemsIndexed(
                     results,
-                    key = { _, r -> "${r.episodeLabel}/${r.fileName}/${r.content.hashCode()}" }
+                    key = { _, r -> keyOf(r) }
                 ) { _, result ->
-                    ResultCard(result = result, viewModel = viewModel)
+                    ResultCard(
+                        result = result,
+                        viewModel = viewModel,
+                        offsetMs = offsets[keyOf(result)] ?: 0L,
+                        onOffsetChange = { offsets = HashMap(offsets).apply { put(keyOf(result), it) } }
+                    )
+                }
+                if (results.isEmpty()) {
+                    notice?.let { text ->
+                        item { Text(text, style = MaterialTheme.typography.bodyMedium, color = SubFlowColors.Accent) }
+                    }
+                    if (leads.isNotEmpty()) {
+                        item {
+                            Text(
+                                stringResource(R.string.leads_title),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SubFlowColors.TextSecondary
+                            )
+                        }
+                        items(leads.size) { i ->
+                            val lead = leads[i]
+                            TextButton(onClick = { runCatching { uriHandler.openUri(lead.url) } }) {
+                                Text(
+                                    "${lead.sourceName} · ${lead.title.take(80)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SubFlowColors.TextPrimary
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -127,7 +163,7 @@ fun ResultScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
                 ) {
                     TextButton(onClick = {
-                        val snapshot = results
+                        val snapshot = results.map { shifted(it) }
                         scope.launch {
                             val n = withContext(Dispatchers.IO) {
                                 snapshot.count { viewModel.saveResultToDownloads(it) }
@@ -138,7 +174,7 @@ fun ResultScreen(
                         Text(savedAll ?: stringResource(R.string.save_all), color = SubFlowColors.Success)
                     }
                     TextButton(onClick = {
-                        val items = results.map { it.fileName to it.content }
+                        val items = results.map { shifted(it) }.map { it.fileName to it.content }
                         scope.launch {
                             val uris = withContext(Dispatchers.IO) { FileUtils.writeShareFiles(context, items) }
                             FileUtils.fireShareMultiple(context, uris)
@@ -188,7 +224,12 @@ fun ResultScreen(
 
 // one card per .srt, expands to save/share/mux actions
 @Composable
-private fun ResultCard(result: SubtitleResult, viewModel: SearchViewModel) {
+private fun ResultCard(
+    result: SubtitleResult,
+    viewModel: SearchViewModel,
+    offsetMs: Long,
+    onOffsetChange: (Long) -> Unit
+) {
     val context = LocalContext.current
     val cardScope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
@@ -197,7 +238,6 @@ private fun ResultCard(result: SubtitleResult, viewModel: SearchViewModel) {
     var showMuxInfo by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
     // manual timing nudge, shifted content is what gets saved
-    var offsetMs by remember { mutableStateOf(0L) }
     val effective = remember(offsetMs, result) {
         if (offsetMs == 0L) result else result.copy(content = SyncEngine.shift(result.content, offsetMs))
     }
@@ -232,7 +272,7 @@ private fun ResultCard(result: SubtitleResult, viewModel: SearchViewModel) {
                 // source label · episode · size · method
                 Text(
                     "${result.sourceName} · ${result.episodeLabel.ifBlank { "—" }} · " +
-                        "${result.sizeBytes / 1024}KB · ${result.method}",
+                        "${(result.sizeBytes + 1023) / 1024}KB · ${result.method}",
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (result.qualityScore > 0 || result.tonePreserved ||
@@ -273,7 +313,7 @@ private fun ResultCard(result: SubtitleResult, viewModel: SearchViewModel) {
                 style = MaterialTheme.typography.bodySmall
             )
             Spacer(Modifier.height(12.dp))
-            TimingRow(offsetMs = offsetMs, onChange = { offsetMs = it })
+            TimingRow(offsetMs = offsetMs, onChange = onOffsetChange)
             Spacer(Modifier.height(8.dp))
             val downloadedText = stringResource(R.string.saved)
             val downloadFailText = stringResource(R.string.save_failed)

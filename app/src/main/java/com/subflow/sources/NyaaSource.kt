@@ -44,7 +44,7 @@ class NyaaSource : SubtitleSource {
                 val doc = Jsoup.parse(html, "https://nyaa.si")
                 val rows = doc.select("table.torrent-list tbody tr")
                 if (rows.isEmpty()) break
-                for (row in rows.take(12)) {
+                for (row in rows) {
                     val link = row.selectFirst("td:nth-child(2) a:not(.comments)") ?: continue
                     val magnet = row.select("a[href^=magnet:]").firstOrNull()?.attr("href")
                     val title = link.text()
@@ -72,10 +72,14 @@ class NyaaSource : SubtitleSource {
                             when { lower.contains("multi") -> 8; subMarker -> 5; else -> 0 }
                     )
                 }
-                if (out.size >= 6) break
+                if (out.size >= 6 || rows.size < FULL_PAGE) break
             }
             if (out.isNotEmpty()) break
         }
         return out.distinctBy { it.magnet ?: it.title }.sortedByDescending { it.score }
+    }
+
+    private companion object {
+        const val FULL_PAGE = 75
     }
 }

@@ -118,6 +118,11 @@ Java_com_subflow_pipeline_WhisperEngine_nativeRequestAbort(JNIEnv *, jclass) {
     g_abort.store(true, std::memory_order_relaxed);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_subflow_pipeline_WhisperEngine_nativeResetAbort(JNIEnv *, jclass) {
+    g_abort.store(false, std::memory_order_relaxed);
+}
+
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_subflow_pipeline_WhisperEngine_nativeTranscribe(
         JNIEnv *env, jclass /*clazz*/, jstring jModelPath, jstring jWavPath, jint jMaxSamples) {
@@ -127,8 +132,6 @@ Java_com_subflow_pipeline_WhisperEngine_nativeTranscribe(
     // the search can never be marked FAILED.
     whisper_context *ctx = nullptr;
     try {
-        g_abort.store(false, std::memory_order_relaxed);
-
         const char *model_path = env->GetStringUTFChars(jModelPath, nullptr);
         const char *wav_path = env->GetStringUTFChars(jWavPath, nullptr);
         if (model_path == nullptr || wav_path == nullptr) {

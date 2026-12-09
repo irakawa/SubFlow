@@ -33,4 +33,31 @@ object LangCatalog {
     fun threeLetter(code: String): String = byCode(code).threeLetter
 
     fun nativeName(code: String): String = byCode(code).nativeName
+
+    fun codeFor(value: String?): String? = when (value?.trim()?.lowercase()) {
+        "tr", "tur", "turkish", "türkçe" -> "tr"
+        "en", "eng", "english" -> "en"
+        "ja", "jp", "jpn", "japanese", "japonca" -> "ja"
+        "zh", "cn", "zho", "chi", "chinese", "mandarin", "çince" -> "zh"
+        "ko", "kr", "kor", "korean", "korece" -> "ko"
+        "de", "ger", "deu", "german" -> "de"
+        "es", "spa", "spanish" -> "es"
+        "fr", "fre", "fra", "french" -> "fr"
+        "it", "ita", "italian" -> "it"
+        "pt", "por", "portuguese" -> "pt"
+        "ru", "rus", "russian" -> "ru"
+        "ar", "ara", "arabic" -> "ar"
+        "id", "ind", "indonesian" -> "id"
+        "pl", "pol", "polish" -> "pl"
+        "nl", "dut", "nld", "dutch" -> "nl"
+        else -> null
+    }
+
+    fun englishNameOrCode(code: String): String =
+        supported.firstOrNull { it.code == code }?.englishName ?: when (code) {
+            "ja" -> "Japanese"
+            "zh" -> "Chinese"
+            "ko" -> "Korean"
+            else -> code
+        }
 }

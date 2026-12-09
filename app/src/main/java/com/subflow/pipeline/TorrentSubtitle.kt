@@ -45,13 +45,16 @@ object TorrentSubtitle {
     /**
      * Hard ceiling on payload pulled from the swarm, across every magnet in one attempt.
      *
-     * ffmpeg has no index for the container, so it seeks around to find the subtitle
-     * track and libtorrent fetches whatever pieces those seeks land on. Parsing the MKV
-     * SeekHead/Cues would make the reads targeted; until then this is what keeps a
-     * subtitle lookup from quietly pulling a gigabyte of video onto the device. It is a
-     * harm bound, not a technical requirement — hitting it aborts the attempt.
+     * Subtitle packets are interleaved with the video in the container, so ffmpeg reads
+     * the whole file to extract the track and libtorrent fetches each piece as ffmpeg
+     * asks for it. A file larger than this is skipped before anything is fetched. The
+     * path only runs on an unmetered network, and the pieces are deleted afterwards.
      */
-    const val MAX_DOWNLOAD_BYTES = 256L * 1024 * 1024
+    const val MAX_DOWNLOAD_BYTES = 2048L * 1024 * 1024
+
+    private const val PROTOCOL_UPLOAD_BYTES_PER_SEC = 20_000
+
+    private const val FREE_SPACE_MARGIN_BYTES = 512L * 1024 * 1024
 
     /** libtorrent reports -1 before a handle produces real status; that is not over budget. */
     fun overBudget(downloadedBytes: Long): Boolean =
@@ -74,8 +77,10 @@ object TorrentSubtitle {
      * switched off here:
      *  - unchoke slots set to 0, with the fixed-slots choker so that limit is the one
      *    that decides. No unchoked peer means no peer is served payload.
-     *  - upload rate limited to 1 byte/s. It cannot be 0: libtorrent reads 0 as
-     *    "unlimited", so 1 is the floor.
+     *  - upload rate capped at [PROTOCOL_UPLOAD_BYTES_PER_SEC]. The cap counts protocol
+     *    messages too, and requests have to be sent to download anything: at 1 byte/s a
+     *    68-byte handshake took 68 seconds and no piece ever arrived. With no unchoke
+     *    slot nobody is served payload anyway; the cap only bounds the overhead.
      *  - outgoing connections while seeding disabled, and the seed slot count set to 0.
      *
      * What still leaves the device, and cannot be switched off while the feature works
@@ -87,12 +92,11 @@ object TorrentSubtitle {
     private fun tunedSession(): SessionManager {
         val sp = SettingsPack()
             .enableDht(true)
-            .broadcastLSD(true) // local peer discovery (same Wi-Fi)
+            .setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true) // local peer discovery (same Wi-Fi)
             .setString(settings_pack.string_types.dht_bootstrap_nodes.swigValue(), DHT_ROUTERS)
             .setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
             .setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
-            // 0 would mean "unlimited" here, so 1 byte/s is the real floor
-            .setInteger(settings_pack.int_types.upload_rate_limit.swigValue(), 1)
+            .setInteger(settings_pack.int_types.upload_rate_limit.swigValue(), PROTOCOL_UPLOAD_BYTES_PER_SEC)
             // the rate-based choker ignores the slot limit, so pin the algorithm first
             .setInteger(
                 settings_pack.int_types.choking_algorithm.swigValue(),
@@ -115,6 +119,11 @@ object TorrentSubtitle {
         "http://nyaa.tracker.wf:7777/announce",
         "udp://tracker.coppersurfer.tk:6969/announce"
     )
+
+    private fun magnetParams(magnet: String, key: String): List<String> =
+        magnet.substringAfter('?', "").split('&')
+            .filter { it.startsWith("$key=") }
+            .map { java.net.URLDecoder.decode(it.substringAfter('='), "UTF-8") }
 
     private fun withTrackers(magnet: String): String {
         if (!magnet.startsWith("magnet:")) return magnet
@@ -212,6 +221,14 @@ object TorrentSubtitle {
                 }
             }
             if (fileIndex < 0) { onLog(L10n.t(R.string.log_torrent_no_video)); return null }
+            if (overBudget(bestSize)) {
+                onLog(L10n.t(R.string.log_torrent_too_large, megabytes(bestSize), megabytes(MAX_DOWNLOAD_BYTES)))
+                return null
+            }
+            if (context.cacheDir.usableSpace - FREE_SPACE_MARGIN_BYTES < bestSize) {
+                onLog(L10n.t(R.string.log_torrent_no_space, megabytes(bestSize)))
+                return null
+            }
 
             // dir keyed by info-hash so a slow async remove() of a prior magnet can't
             // collide with this one's storage. each magnet owns its own subdir.
@@ -223,9 +240,18 @@ object TorrentSubtitle {
             // download only the chosen file so ffmpeg's range reads resolve quickly
             val priorities = Array(files.numFiles()) { if (it == fileIndex) Priority.NORMAL else Priority.IGNORE }
             handle.prioritizeFiles(priorities)
-            // belt and braces over the session-wide limit: this torrent gives back 1 byte/s
-            runCatching { handle.setUploadLimit(1) }
+            runCatching { handle.setFlags(com.frostwire.jlibtorrent.TorrentFlags.SEQUENTIAL_DOWNLOAD) }
+            runCatching { handle.setUploadLimit(PROTOCOL_UPLOAD_BYTES_PER_SEC) }
             handle.resume()
+            for (tracker in (magnetParams(magnet, "tr") + extraTrackers).distinct()) {
+                runCatching { handle.addTracker(com.frostwire.jlibtorrent.AnnounceEntry(tracker)) }
+            }
+            for (peer in magnetParams(magnet, "x.pe")) {
+                val port = peer.substringAfterLast(':').toIntOrNull() ?: continue
+                runCatching {
+                    handle.swig().connect_peer(com.frostwire.jlibtorrent.TcpEndpoint(peer.substringBeforeLast(':'), port).swig())
+                }
+            }
 
             val videoFile = File(dir, files.filePath(fileIndex))
             // measured at session level so the ceiling covers every magnet in this attempt,
@@ -233,9 +259,9 @@ object TorrentSubtitle {
             server = LoopbackFileServer(handle, ti, fileIndex, videoFile) {
                 runCatching { session.totalDownload() }.getOrDefault(0L)
             }.also { it.start() }
-            val url = "http://127.0.0.1:${server.port}/video"
-            // shown to the user, so it says what actually happens: the pieces the subtitle
-            // track spans are fetched, not the whole file, and not nothing
+            val url = "http://127.0.0.1:${server.port}${server.path}"
+            // shown to the user, so it says what actually happens: the file's pieces are
+            // fetched as ffmpeg reads through it, and deleted afterwards
             onLog(L10n.t(R.string.log_torrent_streaming))
 
             val extracted = FFmpegTools.extractSubtitleFromHttp(url, context.cacheDir, release.targetLang) { onLog(it) }
@@ -293,6 +319,7 @@ object TorrentSubtitle {
 
         private val socket = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
         val port: Int get() = socket.localPort
+        val path = "/" + java.util.UUID.randomUUID().toString()
         @Volatile private var running = true
         private val fileOffset = ti.files().fileOffset(fileIndex)
         private val fileSize = ti.files().fileSize(fileIndex)
@@ -324,7 +351,7 @@ object TorrentSubtitle {
             val reader = c.getInputStream().bufferedReader()
             val requestLine = reader.readLine() ?: return@use
             // only the one known path is served
-            if (!requestLine.contains("/video")) {
+            if (requestLine.split(' ').getOrNull(1) != path) {
                 runCatching { c.getOutputStream().write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray()) }
                 return@use
             }
@@ -354,6 +381,10 @@ object TorrentSubtitle {
                 append("Content-Length: $length\r\n\r\n")
             }
             val outStream = c.getOutputStream()
+            if (!awaitPieces(rangeStart, minOf(rangeStart + 256 * 1024 - 1, rangeEnd))) {
+                runCatching { outStream.write("HTTP/1.1 503 Service Unavailable\r\n\r\n".toByteArray()) }
+                return@use
+            }
             outStream.write(head.toByteArray())
             val chunk = ByteArray(256 * 1024)
             RandomAccessFile(file, "r").use { raf ->
@@ -394,6 +425,11 @@ object TorrentSubtitle {
                     }
                     Thread.sleep(120)
                 }
+            }
+            runCatching { handle.flushCache() }
+            while (!file.exists() || file.length() <= end) {
+                if (!running || System.currentTimeMillis() > deadline) return false
+                Thread.sleep(60)
             }
             return true
         }
